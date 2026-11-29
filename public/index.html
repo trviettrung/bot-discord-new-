@@ -198,7 +198,9 @@ function formatDate(iso){
 
 async function refresh(){
   try{
-    const res  = await fetch('/api/stats');
+    const res  = await fetch('/api/stats', {
+      headers: { 'bypass-tunnel-reminder': 'true' }
+    });
     const json = await res.json();
     if(!json.ok) throw new Error(json.error);
     const d = json.data;

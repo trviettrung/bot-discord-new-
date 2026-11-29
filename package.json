@@ -12,6 +12,7 @@
     "google-auth-library": "^9.15.1",
     "google-spreadsheet": "^4.1.4",
     "libsodium-wrappers": "^0.8.4",
+    "localtunnel": "^2.0.2",
     "node": "^22.23.0"
   },
   "overrides": {
