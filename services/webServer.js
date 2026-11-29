@@ -1,10 +1,12 @@
 /**
  * services/webServer.js
- * Chỉ expose /api/stats cho web dashboard bên ngoài gọi vào
- * Không serve static — static do project noitu-web đảm nhiệm
+ * Express server nhúng trực tiếp trong bot:
+ * - Serve trang web Dashboard tại trang chủ (/)
+ * - Cung cấp API /api/stats và /health
  */
 
-const express    = require('express');
+const express = require('express');
+const path    = require('path');
 const { getStats } = require('./stats');
 
 let _client = null;
@@ -15,12 +17,15 @@ function startWebServer(client) {
     const app  = express();
     const PORT = process.env.WEB_PORT || process.env.SERVER_PORT || process.env.PORT || 3000;
 
-    // CORS — cho phép web project khác domain gọi vào
+    // CORS cho phép gọi từ bên ngoài nếu cần (ví dụ web giới thiệu gọi ké API)
     app.use((_req, res, next) => {
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Allow-Methods', 'GET');
         next();
     });
+
+    // Phục vụ file tĩnh từ thư mục public/
+    app.use(express.static(path.join(__dirname, '..', 'public')));
 
     // API stats
     app.get('/api/stats', (_req, res) => {
@@ -36,8 +41,13 @@ function startWebServer(client) {
         res.json({ ok: true, uptime: process.uptime() });
     });
 
+    // Fallback mọi route về index.html
+    app.get('*', (_req, res) => {
+        res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
+    });
+
     app.listen(PORT, () => {
-        console.log(`🌐 Bot API server đang chạy tại port ${PORT} (endpoint: /api/stats)`);
+        console.log(`🌐 Web Dashboard & API đang chạy tại port ${PORT}`);
     });
 }
 
