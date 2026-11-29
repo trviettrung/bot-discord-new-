@@ -1,10 +1,10 @@
 /**
  * services/webServer.js
- * Express server nhúng vào bot — hiển thị dashboard chỉ số
+ * Chỉ expose /api/stats cho web dashboard bên ngoài gọi vào
+ * Không serve static — static do project noitu-web đảm nhiệm
  */
 
-const express = require('express');
-const path    = require('path');
+const express    = require('express');
 const { getStats } = require('./stats');
 
 let _client = null;
@@ -15,26 +15,29 @@ function startWebServer(client) {
     const app  = express();
     const PORT = process.env.WEB_PORT || 3000;
 
-    // Phục vụ file tĩnh từ thư mục public/
-    app.use(express.static(path.join(__dirname, '..', 'public')));
+    // CORS — cho phép web project khác domain gọi vào
+    app.use((_req, res, next) => {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET');
+        next();
+    });
 
-    // API trả về JSON chỉ số
+    // API stats
     app.get('/api/stats', (_req, res) => {
         try {
-            const data = getStats(_client);
-            res.json({ ok: true, data });
+            res.json({ ok: true, data: getStats(_client) });
         } catch (err) {
             res.status(500).json({ ok: false, error: err.message });
         }
     });
 
-    // Mọi route khác → trả về index.html (SPA)
-    app.get('*', (_req, res) => {
-        res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
+    // Health check
+    app.get('/health', (_req, res) => {
+        res.json({ ok: true, uptime: process.uptime() });
     });
 
     app.listen(PORT, () => {
-        console.log(`🌐 Web dashboard đang chạy tại port ${PORT}`);
+        console.log(`🌐 Bot API server đang chạy tại port ${PORT} (endpoint: /api/stats)`);
     });
 }
 
