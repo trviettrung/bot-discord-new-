@@ -1,44 +1,74 @@
 /**
  * services/webServer.js
  * Express server nhúng trực tiếp trong bot:
- * - Serve trang web Dashboard tại trang chủ (/)
+ * - Serve Dashboard HTML tại trang chủ (/)
  * - Cung cấp API /api/stats và /health
- * - Tự động tạo Public Tunnel (LocalTunnel) để vượt qua Firewall Wispbyte
+ * - Tự động tạo Cloudflare Tunnel (TryCloudflare) — Vào thẳng 100%, không bị hiện trang xác nhận
+ * - Tự động fallback về LocalTunnel nếu Cloudflare gặp sự cố
  */
 
-const express     = require('express');
-const path        = require('path');
-const localtunnel = require('localtunnel');
+const express = require('express');
+const path    = require('path');
+const fs      = require('fs');
 const { getStats } = require('./stats');
 
 let _client = null;
 
-async function startTunnel(port) {
-    const customSubdomain = process.env.TUNNEL_SUBDOMAIN || undefined;
-
+// Khởi động Cloudflare Tunnel
+async function startCloudflareTunnel(port) {
     try {
-        const tunnel = await localtunnel({
-            port,
-            subdomain: customSubdomain
+        const { Tunnel, bin, install } = require('cloudflared');
+
+        // Tự động tải binary cloudflared nếu chưa có
+        if (!fs.existsSync(bin)) {
+            console.log('⚡ Đang chuẩn bị Cloudflare Tunnel binary...');
+            await install(bin);
+        }
+
+        const tunnel = Tunnel.quick(`http://127.0.0.1:${port}`);
+
+        tunnel.once('url', (url) => {
+            console.log('\n==================================================');
+            console.log(`🚀 CLOUDFLARE DASHBOARD URL: ${url}`);
+            console.log('👉 Vào thẳng 100% — Không bị hiện trang xác nhận bảo mật!');
+            console.log('==================================================\n');
         });
 
-        console.log('\n==================================================');
-        console.log(`🚀 PUBLIC DASHBOARD URL: ${tunnel.url}`);
-        console.log('👉 Truy cập đường link trên để xem Dashboard trực tiếp!');
-        console.log('==================================================\n');
-
-        tunnel.on('close', () => {
-            console.warn('⚠️ Tunnel bị ngắt. Đang tự động kết nối lại sau 5s...');
-            setTimeout(() => startTunnel(port), 5000);
+        tunnel.on('exit', (code) => {
+            console.warn(`⚠️ Cloudflare Tunnel thoát (code: ${code}). Đang kết nối lại sau 5s...`);
+            setTimeout(() => startCloudflareTunnel(port), 5000);
         });
 
         tunnel.on('error', (err) => {
-            console.error('⚠️ Lỗi Tunnel:', err.message);
+            console.error('⚠️ Lỗi Cloudflare Tunnel:', err.message);
+        });
+
+        return true;
+    } catch (err) {
+        console.error('⚠️ Không thể khởi tạo Cloudflare Tunnel:', err.message);
+        console.log('🔄 Đang chuyển sang LocalTunnel làm dự phòng...');
+        startLocalTunnelFallback(port);
+        return false;
+    }
+}
+
+// Fallback sang LocalTunnel nếu Cloudflare không khả dụng
+async function startLocalTunnelFallback(port) {
+    try {
+        const localtunnel = require('localtunnel');
+        const tunnel = await localtunnel({ port });
+
+        console.log('\n==================================================');
+        console.log(`🚀 LOCALTUNNEL DASHBOARD URL: ${tunnel.url}`);
+        console.log('👉 Truy cập đường link trên để xem Dashboard!');
+        console.log('==================================================\n');
+
+        tunnel.on('close', () => {
+            console.warn('⚠️ LocalTunnel bị ngắt. Đang kết nối lại sau 5s...');
+            setTimeout(() => startLocalTunnelFallback(port), 5000);
         });
     } catch (err) {
-        console.error('⚠️ Không thể khởi tạo Tunnel:', err.message);
-        console.log('🔄 Đang thử lại sau 10s...');
-        setTimeout(() => startTunnel(port), 10000);
+        console.error('⚠️ Lỗi LocalTunnel fallback:', err.message);
     }
 }
 
@@ -81,8 +111,8 @@ function startWebServer(client) {
     const server = app.listen(PORT, '0.0.0.0', () => {
         console.log(`🌐 Web Dashboard & API nội bộ đang chạy tại http://0.0.0.0:${PORT}`);
         
-        // Tự động khởi tạo Public Tunnel
-        startTunnel(PORT);
+        // Khởi động Cloudflare Tunnel
+        startCloudflareTunnel(PORT);
     });
 
     server.on('error', (err) => {
