@@ -46,8 +46,12 @@ function startWebServer(client) {
         res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
     });
 
-    app.listen(PORT, () => {
-        console.log(`🌐 Web Dashboard & API đang chạy tại port ${PORT}`);
+    const server = app.listen(PORT, '0.0.0.0', () => {
+        console.log(`🌐 Web Dashboard & API đang chạy tại http://0.0.0.0:${PORT}`);
+    });
+
+    server.on('error', (err) => {
+        console.error(`⚠️ Lỗi khởi động Web Dashboard trên port ${PORT}:`, err.message);
     });
 }
 
