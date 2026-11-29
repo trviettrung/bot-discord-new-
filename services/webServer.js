@@ -41,8 +41,8 @@ function startWebServer(client) {
         res.json({ ok: true, uptime: process.uptime() });
     });
 
-    // Fallback mọi route về index.html
-    app.get('*', (_req, res) => {
+    // Fallback mọi route còn lại về index.html (tương thích cả Express v4 và v5)
+    app.use((_req, res) => {
         res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
     });
 
