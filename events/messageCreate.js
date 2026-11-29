@@ -22,6 +22,8 @@ const {
     "../games/wordconnect/gameManager"
 );
 
+const { increment } = require("../services/stats");
+
 const {
     getWordPoints,
     addScore
@@ -139,6 +141,9 @@ module.exports = {
 
         if (!message.guild)
             return;
+
+        // Đếm tin nhắn nhận được
+        increment("messagesReceived");
 
         /*
         ========================

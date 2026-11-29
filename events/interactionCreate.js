@@ -1,3 +1,5 @@
+const { increment } = require("../services/stats");
+
 module.exports = {
     name: "interactionCreate",
 
@@ -6,6 +8,8 @@ module.exports = {
 
         const command = client.commands.get(interaction.commandName);
         if (!command) return;
+
+        increment("commandsHandled");
 
         try {
             await command.execute(interaction, client);

@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Bot Dashboard</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  :root{
+    --bg:#0d1117;--surface:#161b22;--surface2:#21262d;
+    --border:#30363d;--accent:#58a6ff;--accent2:#3fb950;
+    --warn:#d29922;--danger:#f85149;--text:#e6edf3;--muted:#8b949e;
+    --ping-good:#3fb950;--ping-mid:#d29922;--ping-bad:#f85149;
+  }
+  body{background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,sans-serif;min-height:100vh}
+
+  /* ── HEADER ── */
+  header{
+    background:var(--surface);border-bottom:1px solid var(--border);
+    padding:16px 24px;display:flex;align-items:center;gap:14px;
+    position:sticky;top:0;z-index:10;
+  }
+  .bot-avatar{
+    width:44px;height:44px;border-radius:50%;
+    background:linear-gradient(135deg,#5865f2,#58a6ff);
+    display:flex;align-items:center;justify-content:center;font-size:22px;
+  }
+  .bot-name{font-size:1.1rem;font-weight:700;color:var(--text)}
+  .bot-tag{font-size:.8rem;color:var(--muted);margin-top:2px}
+  .status-dot{
+    width:10px;height:10px;border-radius:50%;background:#3fb950;
+    margin-left:auto;box-shadow:0 0 8px #3fb950;animation:pulse 2s infinite;
+  }
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+  .status-label{font-size:.8rem;color:var(--accent2);margin-left:6px}
+
+  /* ── MAIN ── */
+  main{max-width:960px;margin:0 auto;padding:24px 16px}
+
+  /* ── GRID CARDS ── */
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px;margin-bottom:28px}
+  .card{
+    background:var(--surface);border:1px solid var(--border);border-radius:10px;
+    padding:18px 20px;transition:.2s;
+  }
+  .card:hover{border-color:var(--accent);transform:translateY(-2px)}
+  .card-label{font-size:.72rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin-bottom:8px}
+  .card-value{font-size:1.6rem;font-weight:700;color:var(--text);line-height:1}
+  .card-sub{font-size:.75rem;color:var(--muted);margin-top:5px}
+  .card-icon{font-size:1.4rem;margin-bottom:10px}
+
+  /* Màu ping */
+  .ping-good{color:var(--ping-good)}
+  .ping-mid {color:var(--ping-mid)}
+  .ping-bad {color:var(--ping-bad)}
+
+  /* ── UPTIME BAR ── */
+  .section-title{font-size:.85rem;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:12px}
+  .uptime-card{
+    background:var(--surface);border:1px solid var(--border);border-radius:10px;
+    padding:20px 24px;margin-bottom:28px;
+  }
+  .uptime-big{font-size:2rem;font-weight:700;color:var(--accent);letter-spacing:.02em}
+  .uptime-since{font-size:.8rem;color:var(--muted);margin-top:4px}
+
+  /* ── MEMORY BAR ── */
+  .mem-card{
+    background:var(--surface);border:1px solid var(--border);border-radius:10px;
+    padding:20px 24px;margin-bottom:28px;
+  }
+  .mem-row{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+  .mem-label{font-size:.82rem;color:var(--muted)}
+  .mem-val{font-size:.82rem;color:var(--text);font-weight:600}
+  .bar-track{height:8px;background:var(--surface2);border-radius:4px;overflow:hidden;margin-bottom:4px}
+  .bar-fill{height:100%;border-radius:4px;background:linear-gradient(90deg,#58a6ff,#3fb950);transition:width .6s ease}
+
+  /* ── FOOTER ── */
+  footer{text-align:center;padding:20px;color:var(--muted);font-size:.75rem;border-top:1px solid var(--border);margin-top:8px}
+
+  /* ── SPINNER ── */
+  .spinner{display:inline-block;width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite;vertical-align:middle;margin-right:6px}
+  @keyframes spin{to{transform:rotate(360deg)}}
+
+  /* ── LAST UPDATED ── */
+  #refresh-info{font-size:.72rem;color:var(--muted);text-align:right;margin-bottom:12px}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="bot-avatar">🤖</div>
+  <div>
+    <div class="bot-name" id="hdr-name">Discord Bot</div>
+    <div class="bot-tag" id="hdr-tag">Đang tải...</div>
+  </div>
+  <div class="status-dot" id="status-dot" style="display:none"></div>
+  <span class="status-label" id="status-label" style="display:none">Online</span>
+</header>
+
+<main>
+  <div id="refresh-info"><span class="spinner"></span>Đang tải dữ liệu...</div>
+
+  <!-- UPTIME -->
+  <div class="section-title">⏱ Thời gian hoạt động</div>
+  <div class="uptime-card">
+    <div class="uptime-big" id="uptime">--</div>
+    <div class="uptime-since" id="since">Khởi động lúc: --</div>
+  </div>
+
+  <!-- STAT CARDS -->
+  <div class="section-title">📊 Chỉ số chung</div>
+  <div class="grid">
+    <div class="card">
+      <div class="card-icon">🏓</div>
+      <div class="card-label">Ping (WebSocket)</div>
+      <div class="card-value" id="ping">--</div>
+      <div class="card-sub">ms</div>
+    </div>
+    <div class="card">
+      <div class="card-icon">🏠</div>
+      <div class="card-label">Servers</div>
+      <div class="card-value" id="guilds">--</div>
+      <div class="card-sub">server đang phục vụ</div>
+    </div>
+    <div class="card">
+      <div class="card-icon">👥</div>
+      <div class="card-label">Thành viên</div>
+      <div class="card-value" id="users">--</div>
+      <div class="card-sub">tổng thành viên</div>
+    </div>
+    <div class="card">
+      <div class="card-icon">⚡</div>
+      <div class="card-label">Lệnh đã xử lý</div>
+      <div class="card-value" id="commands">--</div>
+      <div class="card-sub">từ lúc khởi động</div>
+    </div>
+    <div class="card">
+      <div class="card-icon">💬</div>
+      <div class="card-label">Tin nhắn nhận</div>
+      <div class="card-value" id="messages">--</div>
+      <div class="card-sub">từ lúc khởi động</div>
+    </div>
+    <div class="card">
+      <div class="card-icon">🎮</div>
+      <div class="card-label">Game đang chạy</div>
+      <div class="card-value" id="sessions">--</div>
+      <div class="card-sub">phòng wordconnect</div>
+    </div>
+    <div class="card">
+      <div class="card-icon">🔤</div>
+      <div class="card-label">Từ đã chơi</div>
+      <div class="card-value" id="words">--</div>
+      <div class="card-sub">lượt</div>
+    </div>
+    <div class="card">
+      <div class="card-icon">⚙️</div>
+      <div class="card-label">Node.js</div>
+      <div class="card-value" id="node" style="font-size:1rem;padding-top:6px">--</div>
+      <div class="card-sub">phiên bản runtime</div>
+    </div>
+  </div>
+
+  <!-- MEMORY -->
+  <div class="section-title">🧠 Bộ nhớ RAM</div>
+  <div class="mem-card">
+    <div class="mem-row">
+      <span class="mem-label">Heap đang dùng</span>
+      <span class="mem-val"><span id="heap-used">--</span> MB / <span id="heap-total">--</span> MB</span>
+    </div>
+    <div class="bar-track"><div class="bar-fill" id="heap-bar" style="width:0%"></div></div>
+    <div class="mem-row" style="margin-top:14px">
+      <span class="mem-label">RSS (tổng process)</span>
+      <span class="mem-val"><span id="rss">--</span> MB</span>
+    </div>
+  </div>
+</main>
+
+<footer>Tự động làm mới mỗi <strong>10 giây</strong> &nbsp;·&nbsp; Node.js Discord Bot Dashboard</footer>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function pingClass(ms){
+  if(ms < 0) return '';
+  if(ms < 100) return 'ping-good';
+  if(ms < 250) return 'ping-mid';
+  return 'ping-bad';
+}
+
+function fmt(n){ return Number(n).toLocaleString('vi-VN'); }
+
+function formatDate(iso){
+  const d = new Date(iso);
+  return d.toLocaleString('vi-VN',{hour12:false,
+    year:'numeric',month:'2-digit',day:'2-digit',
+    hour:'2-digit',minute:'2-digit',second:'2-digit'});
+}
+
+async function refresh(){
+  try{
+    const res  = await fetch('/api/stats');
+    const json = await res.json();
+    if(!json.ok) throw new Error(json.error);
+    const d = json.data;
+
+    // Header
+    $('hdr-tag').textContent  = `Node ${d.nodeVersion}`;
+    $('status-dot').style.display   = 'inline-block';
+    $('status-label').style.display = 'inline';
+
+    // Uptime
+    $('uptime').textContent = d.uptime.formatted;
+    $('since').textContent  = 'Khởi động lúc: ' + formatDate(d.uptime.startedAt);
+
+    // Ping
+    const pingEl = $('ping');
+    pingEl.textContent = d.ping >= 0 ? d.ping : '?';
+    pingEl.className   = 'card-value ' + pingClass(d.ping);
+
+    // Counts
+    $('guilds').textContent   = fmt(d.guilds);
+    $('users').textContent    = fmt(d.users);
+    $('commands').textContent = fmt(d.commands);
+    $('messages').textContent = fmt(d.messagesReceived);
+    $('sessions').textContent = fmt(d.activeSessions);
+    $('words').textContent    = fmt(d.wordsPlayed);
+    $('node').textContent     = d.nodeVersion;
+
+    // Memory
+    const used  = parseFloat(d.memory.heapUsedMB);
+    const total = parseFloat(d.memory.heapTotalMB);
+    $('heap-used').textContent  = used.toFixed(1);
+    $('heap-total').textContent = total.toFixed(1);
+    $('rss').textContent        = parseFloat(d.memory.rssMB).toFixed(1);
+    const pct = total > 0 ? Math.min(100,(used/total*100)).toFixed(1) : 0;
+    $('heap-bar').style.width   = pct + '%';
+
+    // Refresh info
+    $('refresh-info').innerHTML = '✅ Cập nhật lúc: <strong>' + new Date().toLocaleTimeString('vi-VN') + '</strong> &nbsp;·&nbsp; Tự động làm mới sau 10s';
+
+  }catch(err){
+    $('refresh-info').innerHTML = '⚠️ Không thể lấy dữ liệu: ' + err.message;
+    $('status-dot').style.display   = 'none';
+    $('status-label').style.display = 'none';
+  }
+}
+
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>
