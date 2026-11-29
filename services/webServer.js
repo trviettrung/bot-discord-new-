@@ -13,7 +13,7 @@ function startWebServer(client) {
     _client = client;
 
     const app  = express();
-    const PORT = process.env.WEB_PORT || 3000;
+    const PORT = process.env.WEB_PORT || process.env.SERVER_PORT || process.env.PORT || 3000;
 
     // CORS — cho phép web project khác domain gọi vào
     app.use((_req, res, next) => {
