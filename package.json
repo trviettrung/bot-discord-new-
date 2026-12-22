@@ -3,6 +3,11 @@
   "version": "1.0.0",
   "main": "index.js",
   "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test",
+    "build:dict": "node scripts/build-dictionary.js"
+  },
   "dependencies": {
     "@discordjs/voice": "^0.16.1",
     "cloudflared": "^0.7.3",

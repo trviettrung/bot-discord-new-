@@ -6,7 +6,10 @@ const botStatus =
     require("../config/status");
 
 const {
-    syncWordsFromGoogleSheet
+    syncWordsFromGoogleSheet,
+    dictionaryStore,
+    dictApiClient,
+    aiClient
 } = require("../games/wordconnect/wordGraph");
 
 const { startWebServer } = require("../services/webServer");
@@ -36,6 +39,39 @@ module.exports = {
         console.log(
             `Bot ready: ${client.user.tag}`
         );
+
+        const stats = dictionaryStore.getStats();
+        console.log(
+            `📚 Từ điển RAM sẵn sàng: ${stats.activeWords} từ hoạt động (gốc: ${stats.baseWords}, custom: ${stats.customWords}, blacklist: ${stats.blacklistedWords})`
+        );
+
+        // Kiểm tra kết nối API từ điển (Tầng 2) & AI fallback (Tầng 3) không chặn luồng chính
+        (async () => {
+            const [dictStatus, aiStatuses] = await Promise.all([
+                dictApiClient.ping(),
+                aiClient.checkConnections()
+            ]);
+
+            if (dictStatus.status === "DISABLED") {
+                console.log("⚪ Tầng 2 Dict API: Đang tắt (ENABLE_DICT_API=false)");
+            } else if (dictStatus.ok) {
+                console.log(`✅ Tầng 2 Dict API kết nối OK (${dictStatus.latencyMs}ms)`);
+            } else {
+                console.warn(`⚠️ Tầng 2 Dict API lỗi (${dictStatus.reason}, ${dictStatus.latencyMs}ms) — sẽ tự fallback sang AI`);
+            }
+
+            for (const ai of aiStatuses) {
+                if (ai.ok) {
+                    console.log(`✅ Tầng 3 AI [${ai.name}] kết nối OK — model: ${ai.model} (${ai.latencyMs}ms)`);
+                } else if (ai.reason === "missing_config") {
+                    console.log(`⚪ Tầng 3 AI [${ai.name}]: Chưa cấu hình API key (bỏ qua)`);
+                } else {
+                    console.warn(`⚠️ Tầng 3 AI [${ai.name}] lỗi — model: ${ai.model} (${ai.reason}, ${ai.latencyMs}ms)`);
+                }
+            }
+        })().catch(err => {
+            console.error("Lỗi kiểm tra kết nối API:", err.message || err);
+        });
 
         // Đồng bộ từ điển từ Google Sheet
         syncWordsFromGoogleSheet().catch(err => {

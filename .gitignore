@@ -6,4 +6,6 @@ data/rejected-player-words.txt
 data/wordconnect-games.json
 data/wordconnect-players/*.json
 google-credentials.json
+data/.*.tmp
+data/*.tmp
 

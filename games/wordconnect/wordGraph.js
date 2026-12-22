@@ -1,454 +1,137 @@
-const fs = require("fs");
-const path = require("path");
+"use strict";
 
-const rootDir = path.join(
-    __dirname,
-    "..",
-    ".."
-);
+const {
+    normalizeVi,
+    toMatchKey,
+    isValidVietnameseTwoWord,
+    splitSyllables,
+    getLastSyllable,
+    hasValidConnect
+} = require("./vnNormalize");
+const { DictionaryStore } = require("./dictionaryStore");
+const { DictApiClient } = require("./dictApiClient");
+const { AiFallbackClient } = require("./aiClient");
+const { WordValidator } = require("./validator");
+const googleSheets = require("../../services/googleSheets");
 
-const dataDir = path.join(
-    rootDir,
-    "data"
-);
+const dictionaryStore = new DictionaryStore();
+const dictApiClient = new DictApiClient();
+const aiClient = new AiFallbackClient();
+function handleAiDecisionToSheet({ word, status, provider }) {
+    const sheetStatus = status === "VALID" ? "active" : "rejected";
+    const addedBy = `ai:${provider || "unknown"}`;
 
-const graphFile = path.resolve(
-    process.env.WORDCONNECT_GRAPH_FILE ||
-    path.join(
-        dataDir,
-        "wordconnect-pairs.json"
-    )
-);
-
-const startWordsFile = path.resolve(
-    process.env.WORDCONNECT_START_WORDS_FILE ||
-    path.join(
-        dataDir,
-        "wordconnect-start-words.json"
-    )
-);
-
-const manualWordsFile = path.resolve(
-    process.env.WORDCONNECT_MANUAL_WORDS_FILE ||
-    path.join(
-        dataDir,
-        "manual-words.txt"
-    )
-);
-
-const vietnameseLetters =
-    "a-zàáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ";
-
-const manualWordPattern = new RegExp(
-    `^[${vietnameseLetters}]+ [${vietnameseLetters}]+$`,
-    "i"
-);
-
-const wordGraph = loadGraph();
-const dictionaryWords = [];
-const startWords = loadStartWords();
-
-loadManualWords();
-rebuildDictionaryWords();
-
-function normalizeWord(text) {
-
-    return String(text || "")
-        .normalize("NFC")
-        .toLowerCase()
-        .replace(/[!,.?]/g, "")
-        .replace(/_/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
+    return googleSheets
+        .upsertWordToSheet({
+            word,
+            addedBy,
+            status: sheetStatus,
+            overwriteExisting: false
+        })
+        .then(res => {
+            if (res?.ok) {
+                console.log(
+                    `☁️ Đã lưu từ AI lên Google Sheet: "${word}" (${sheetStatus}, ${addedBy})`
+                );
+            }
+        })
+        .catch(err => {
+            console.error(`⚠️ Không thể ghi từ AI "${word}" lên Google Sheet:`, err.message || err);
+        });
 }
 
-function splitWord(text) {
+const validator = new WordValidator({
+    store: dictionaryStore,
+    dictApiClient,
+    aiClient,
+    onAiDecision: handleAiDecisionToSheet
+});
 
-    return normalizeWord(text)
-        .split(" ")
-        .filter(Boolean);
+function normalizeWord(text) {
+    return normalizeVi(text);
 }
 
 function isTwoWord(text) {
-
-    return splitWord(text)
-        .length === 2;
-}
-
-function getFirstWord(text) {
-
-    return splitWord(text)
-        .at(0) || "";
-}
-
-function getLastWord(text) {
-
-    return splitWord(text)
-        .at(-1) || "";
-}
-
-function addPair(
-    graph,
-    first,
-    second
-) {
-
-    const cleanFirst =
-        normalizeWord(first);
-
-    const cleanSecond =
-        normalizeWord(second);
-
-    if (
-        !cleanFirst ||
-        !cleanSecond ||
-        cleanFirst.includes(" ") ||
-        cleanSecond.includes(" ")
-    ) return false;
-
-    if (
-        !graph.has(cleanFirst)
-    ) {
-
-        graph.set(
-            cleanFirst,
-            new Set()
-        );
-    }
-
-    const seconds =
-        graph.get(cleanFirst);
-
-    const existed =
-        seconds.has(cleanSecond);
-
-    seconds.add(cleanSecond);
-
-    return !existed;
-}
-
-function addWordToGraph(
-    graph,
-    word
-) {
-
-    const parts =
-        splitWord(word);
-
-    if (
-        parts.length !== 2
-    ) return false;
-
-    return addPair(
-        graph,
-        parts[0],
-        parts[1]
-    );
-}
-
-function loadGraph() {
-
-    const graph =
-        new Map();
-
-    try {
-
-        if (
-            !fs.existsSync(graphFile)
-        ) return graph;
-
-        const data =
-            JSON.parse(
-                fs.readFileSync(
-                    graphFile,
-                    "utf8"
-                )
-            );
-
-        for (
-            const [first, seconds] of Object.entries(data)
-        ) {
-
-            if (
-                !Array.isArray(seconds)
-            ) continue;
-
-            for (const second of seconds) {
-
-                addPair(
-                    graph,
-                    first,
-                    second
-                );
-            }
-        }
-
-    } catch (err) {
-
-        console.error(
-            `Không đọc được ${graphFile}:`,
-            err
-        );
-    }
-
-    return graph;
-}
-
-function loadTextWords(filePath) {
-
-    try {
-
-        if (
-            !fs.existsSync(filePath)
-        ) return [];
-
-        return fs
-            .readFileSync(
-                filePath,
-                "utf8"
-            )
-            .split(/\r?\n/)
-            .map(normalizeWord)
-            .filter(Boolean);
-
-    } catch (err) {
-
-        console.error(
-            `Không đọc được ${filePath}:`,
-            err
-        );
-
-        return [];
-    }
-}
-
-function loadJsonWords(filePath) {
-
-    try {
-
-        if (
-            !fs.existsSync(filePath)
-        ) return [];
-
-        const data =
-            JSON.parse(
-                fs.readFileSync(
-                    filePath,
-                    "utf8"
-                )
-            );
-
-        if (
-            !Array.isArray(data)
-        ) return [];
-
-        return data
-            .map(normalizeWord)
-            .filter(Boolean);
-
-    } catch (err) {
-
-        console.error(
-            `Không đọc được ${filePath}:`,
-            err
-        );
-
-        return [];
-    }
-}
-
-function loadStartWords() {
-
-    return loadJsonWords(startWordsFile)
-        .filter(isKnownWord);
-}
-
-function loadManualWords() {
-
-    for (
-        const word of loadTextWords(manualWordsFile)
-    ) {
-
-        addWordToGraph(
-            wordGraph,
-            word
-        );
-    }
-}
-
-function rebuildDictionaryWords() {
-
-    dictionaryWords.splice(
-        0,
-        dictionaryWords.length
-    );
-
-    for (
-        const [first, seconds] of wordGraph
-    ) {
-
-        for (const second of seconds) {
-
-            dictionaryWords.push(
-                `${first} ${second}`
-            );
-        }
-    }
-}
-
-function isKnownWord(text) {
-
-    const parts =
-        splitWord(text);
-
-    if (
-        parts.length !== 2
-    ) return false;
-
-    return Boolean(
-        wordGraph
-            .get(parts[0])
-            ?.has(parts[1])
-    );
-}
-
-function getRandomPool() {
-
-    if (
-        startWords.length > 0
-    ) return startWords;
-
-    return dictionaryWords.filter(word =>
-        getNextWordCount(word) >= 20
-    );
-}
-
-function getRandomWord() {
-
-    const pool =
-        getRandomPool();
-
-    if (
-        pool.length === 0
-    ) return null;
-
-    const index =
-        Math.floor(
-            Math.random() *
-            pool.length
-        );
-
-    return pool[index];
-}
-
-function getNextWords(text) {
-
-    const lastWord =
-        getLastWord(text);
-
-    return [
-        ...(
-            wordGraph.get(lastWord) ||
-            []
-        )
-    ].map(second =>
-        `${lastWord} ${second}`
-    );
-}
-
-function getNextWordCount(text) {
-
-    return getNextWords(text)
-        .length;
-}
-
-function isDeadWord(text) {
-
-    return getNextWordCount(text) === 0;
+    return splitSyllables(text).length === 2;
 }
 
 function isValidManualWord(text) {
-
-    return manualWordPattern.test(
-        normalizeWord(text)
-    );
+    return isValidVietnameseTwoWord(text);
 }
 
-function readWordSet(filePath) {
-
-    return new Set(
-        loadTextWords(filePath)
-    );
+function isKnownWord(text) {
+    return dictionaryStore.isValid(text);
 }
 
-function appendWordIfMissing(
-    filePath,
-    word
-) {
-
-    const words =
-        readWordSet(filePath);
-
-    if (
-        words.has(word)
-    ) return false;
-
-    fs.mkdirSync(
-        path.dirname(filePath),
-        {
-            recursive: true
-        }
-    );
-
-    const needsNewLine =
-        fs.existsSync(filePath) &&
-        fs.statSync(filePath).size > 0 &&
-        !fs
-            .readFileSync(filePath)
-            .toString("utf8")
-            .endsWith("\n");
-
-    fs.appendFileSync(
-        filePath,
-        `${needsNewLine ? "\n" : ""}${word}\n`,
-        "utf8"
-    );
-
-    return true;
+function getRandomWord() {
+    return dictionaryStore.getRandomWord();
 }
 
-function addWordToRuntime(word) {
-
-    const added =
-        addWordToGraph(
-            wordGraph,
-            word
-        );
-
-    if (added) {
-
-        dictionaryWords.push(word);
-    }
+function getNextWords(text) {
+    return dictionaryStore.getNextWords(text);
 }
 
-const googleSheets = require("../../services/googleSheets");
+function getNextWordCount(text) {
+    return dictionaryStore.getNextWordCount(text);
+}
+
+function isDeadWord(text) {
+    return dictionaryStore.isDeadWord(text);
+}
+
+function getLastWord(text) {
+    return getLastSyllable(text);
+}
+
+function checkConnect(currentWord, input) {
+    return hasValidConnect(currentWord, input);
+}
+
+async function validateWord(rawInput, context) {
+    return validator.validateWord(rawInput, context);
+}
 
 async function syncWordsFromGoogleSheet() {
     try {
         console.log("⏳ Đang đồng bộ từ điển từ Google Sheet (tab Words)...");
-        const wordsList = await googleSheets.getAllWords();
+        const wordsList = await googleSheets.getAllWordEntries();
 
         if (Array.isArray(wordsList)) {
-            let addedCount = 0;
+            let addedValidCount = 0;
+            let addedBlacklistCount = 0;
+
             for (const item of wordsList) {
-                const word = normalizeWord(item.word);
-                if (isTwoWord(word) && !isKnownWord(word)) {
-                    addWordToRuntime(word);
-                    appendWordIfMissing(manualWordsFile, word);
-                    addedCount++;
+                const word = normalizeVi(item?.word);
+                if (!isValidVietnameseTwoWord(word)) continue;
+
+                const sheetStatus = String(item?.status || "active").trim().toLowerCase();
+                if (sheetStatus === "inactive") continue;
+
+                const addedBy = String(item?.addedBy || "").trim();
+                const inferredSource = addedBy.startsWith("ai:")
+                    ? "ai"
+                    : (addedBy.startsWith("api:") ? "api" : "admin");
+
+                const current = dictionaryStore.lookup(word);
+
+                if (sheetStatus === "rejected") {
+                    if (current.status !== "INVALID") {
+                        const res = await dictionaryStore.addInvalidWord(word, inferredSource);
+                        if (res.ok && !res.existed) addedBlacklistCount++;
+                    }
+                    continue;
+                }
+
+                // status === "active"
+                if (current.status === "MISS") {
+                    const res = await dictionaryStore.addValidWord(word, inferredSource);
+                    if (res.ok && !res.existed) addedValidCount++;
                 }
             }
-            console.log(`✅ Đồng bộ thành công: ${wordsList.length} từ trên Google Sheet (${addedCount} từ mới được nạp vào Graph).`);
+
+            console.log(
+                `✅ Đồng bộ thành công: ${wordsList.length} dòng trên Google Sheet (+${addedValidCount} từ hợp lệ, +${addedBlacklistCount} từ blacklist vào RAM).`
+            );
         }
     } catch (err) {
         console.error("⚠️ Lỗi đồng bộ từ Google Sheet:", err.message || err);
@@ -456,9 +139,9 @@ async function syncWordsFromGoogleSheet() {
 }
 
 async function saveKnownWord(text, addedBy = "") {
-    const word = normalizeWord(text);
+    const word = normalizeVi(text);
 
-    if (!isValidManualWord(word)) {
+    if (!isValidVietnameseTwoWord(word)) {
         return {
             ok: false,
             reason: "invalid",
@@ -466,52 +149,40 @@ async function saveKnownWord(text, addedBy = "") {
         };
     }
 
-    if (isKnownWord(word)) {
+    const result = await dictionaryStore.addValidWord(word, "admin");
+    if (!result.ok) {
         return {
-            ok: true,
-            existed: true,
+            ok: false,
+            reason: "invalid",
             word
         };
     }
 
-    // 1. Lưu cục bộ để phục hồi offline
-    appendWordIfMissing(manualWordsFile, word);
-
-    // 2. Thêm vào bộ nhớ runtime/Word Graph ngay lập tức
-    addWordToRuntime(word);
-
-    // 3. Gửi lưu lên Google Sheet
-    try {
-        await googleSheets.addWordToSheet({
-            word,
-            addedBy
-        });
-    } catch (err) {
-        console.error("⚠️ Không thể ghi từ lên Google Sheet:", err.message);
+    if (!result.existed || result.removedFromBlacklist) {
+        try {
+            await googleSheets.upsertWordToSheet({
+                word: result.word,
+                addedBy,
+                status: "active",
+                overwriteExisting: true
+            });
+        } catch (err) {
+            console.error("⚠️ Không thể ghi từ lên Google Sheet:", err.message);
+        }
     }
 
     return {
         ok: true,
-        existed: false,
-        word
+        existed: result.existed && !result.removedFromBlacklist,
+        removedFromBlacklist: Boolean(result.removedFromBlacklist),
+        word: result.word
     };
-}
-
-function checkConnect(
-    currentWord,
-    input
-) {
-
-    if (
-        !isTwoWord(input)
-    ) return false;
-
-    return getFirstWord(input) ===
-        getLastWord(currentWord);
 }
 
 module.exports = {
     normalizeWord,
+    normalizeVi,
+    toMatchKey,
     isKnownWord,
     isDeadWord,
     isTwoWord,
@@ -522,5 +193,10 @@ module.exports = {
     saveKnownWord,
     getLastWord,
     checkConnect,
-    syncWordsFromGoogleSheet
+    syncWordsFromGoogleSheet,
+    validateWord,
+    dictionaryStore,
+    dictApiClient,
+    aiClient,
+    validator
 };

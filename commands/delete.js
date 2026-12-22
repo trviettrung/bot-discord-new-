@@ -58,13 +58,7 @@ module.exports = {
         .addSubcommand(sub =>
             sub
                 .setName("qr")
-                .setDescription("Xóa mã QR thanh toán của chính bạn khỏi hệ thống")
-                .addStringOption(opt =>
-                    opt
-                        .setName("qr_id")
-                        .setDescription("Mã số ID của QR cần xóa (nếu biết)")
-                        .setRequired(false)
-                )
+                .setDescription("Xóa mã QR thanh toán của chính bạn trong server này")
         )
         // Subcommand: DELETE BIRTHDAY
         .addSubcommand(sub =>
@@ -96,14 +90,12 @@ module.exports = {
         */
         if (sub === "qr") {
             const targetUser = interaction.user;
-            const qrId = interaction.options.getString("qr_id")?.trim() || null;
 
             await interaction.deferReply({ ephemeral: true });
 
             const deleteResult = await googleSheets.deleteQRFromSheet({
                 guildId: interaction.guild.id,
-                userId: targetUser.id,
-                qrId
+                userId: targetUser.id
             });
 
             if (deleteResult.notFound) {
@@ -112,7 +104,7 @@ module.exports = {
                 });
             }
 
-            // Trường hợp người dùng có nhiều mã QR và không ghi rõ qr_id
+            // Trường hợp người dùng có nhiều mã QR trong server
             if (deleteResult.multiple) {
                 const qrs = deleteResult.qrs;
                 const selectOptions = qrs.map(q => ({

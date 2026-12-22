@@ -41,18 +41,18 @@ module.exports = {
         .addStringOption(option =>
             option
                 .setName("che_do")
-                .setDescription("Chọn hình thức hiển thị (Public hoặc Private)")
+                .setDescription("Chọn hình thức hiển thị (mặc định: Private)")
                 .setRequired(false)
                 .addChoices(
-                    { name: "Public (Mọi người cùng thấy)", value: "public" },
-                    { name: "Private (Chỉ riêng bạn thấy)", value: "private" }
+                    { name: "Private (Chỉ riêng bạn thấy - mặc định)", value: "private" },
+                    { name: "Public (Mọi người cùng thấy)", value: "public" }
                 )
         ),
 
     async execute(interaction) {
         // Defer ngay lập tức để tránh lỗi 10062 Unknown Interaction (3 giây timeout)
-        const mode = interaction.options.getString("che_do") || "public";
-        const isEphemeral = mode === "private";
+        const mode = interaction.options.getString("che_do") || "private";
+        const isEphemeral = mode !== "public";
 
         await interaction.deferReply({ ephemeral: isEphemeral });
 

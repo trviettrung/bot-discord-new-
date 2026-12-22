@@ -1,53 +1,58 @@
-const {
-    normalizeWord,
-    isKnownWord,
-    isDeadWord,
-    isTwoWord,
-    getRandomWord,
-    getNextWords,
-    getNextWordCount,
-    checkConnect
-} = require(
-    "../games/wordconnect/wordGraph"
-);
+"use strict";
 
 const fs = require("fs");
 const path = require("path");
+const { PermissionFlagsBits } = require("discord.js");
+
+const {
+    validateWord,
+    isDeadWord,
+    getRandomWord,
+    getNextWords,
+    getNextWordCount,
+    toMatchKey
+} = require("../games/wordconnect/wordGraph");
+
+const { parseBooleanEnv } = require("../games/wordconnect/dictApiClient");
+const { ChannelLock, CooldownTracker } = require("../games/wordconnect/channelLock");
 
 const {
     getGame,
     saveGame,
     deleteGame
-} = require(
-    "../games/wordconnect/gameManager"
-);
+} = require("../games/wordconnect/gameManager");
 
 const { increment } = require("../services/stats");
 
 const {
     getWordPoints,
     addScore
-} = require(
-    "../games/wordconnect/playerStore"
-);
+} = require("../games/wordconnect/playerStore");
 
 const {
     handleVoiceMessageCommand
-} = require(
-    "../games/voiceconnect/voiceManager"
-);
+} = require("../games/voiceconnect/voiceManager");
 
-const {
-    PermissionFlagsBits
-} = require("discord.js");
+const OWNER_ID = process.env.BOT_OWNER_ID || "772059345990189066";
+const STRICT_CHANNEL_MODE = parseBooleanEnv(process.env.STRICT_CHANNEL_MODE, false);
+const ENFORCE_CONSECUTIVE_TURN = parseBooleanEnv(process.env.ENFORCE_CONSECUTIVE_TURN, true);
 
-const OWNER_ID = "772059345990189066";
+const configuredRepeatWindow = Number.parseInt(process.env.WORDCONNECT_REPEAT_WINDOW || "0", 10);
+// 0 = kiểm tra lặp trong toàn bộ lịch sử ván hiện tại (tối đa 5000 từ để giới hạn RAM)
+const REPEAT_WINDOW = Number.isFinite(configuredRepeatWindow) && configuredRepeatWindow >= 0
+    ? configuredRepeatWindow
+    : 0;
+const MAX_HISTORY_SIZE = 5000;
 
-function react(
-    message,
-    emoji
-) {
+const configuredCooldownMs = Number.parseInt(process.env.WORDCONNECT_PLAYER_COOLDOWN_MS || "500", 10);
+const PLAYER_COOLDOWN_MS = Number.isFinite(configuredCooldownMs) && configuredCooldownMs >= 0
+    ? configuredCooldownMs
+    : 500;
 
+const channelLock = new ChannelLock();
+const cooldownTracker = new CooldownTracker(PLAYER_COOLDOWN_MS);
+
+function react(message, emoji) {
     return message
         .react(emoji)
         .catch(console.error);
@@ -60,18 +65,8 @@ const rejectedWordsFile = path.join(
     "rejected-player-words.txt"
 );
 
-function logRejectedWord(
-    message,
-    word,
-    reason
-) {
-
-    fs.mkdirSync(
-        path.dirname(rejectedWordsFile),
-        {
-            recursive: true
-        }
-    );
+function logRejectedWord(message, word, reason) {
+    fs.mkdirSync(path.dirname(rejectedWordsFile), { recursive: true });
 
     const line = [
         new Date().toISOString(),
@@ -92,24 +87,10 @@ function logRejectedWord(
     );
 }
 
-function rejectWord(
-    message,
-    word,
-    reason,
-    penalty = 0,
-    scoreReason = null
-) {
+function rejectWord(message, word, reason, penalty = 0, scoreReason = null) {
+    logRejectedWord(message, word, reason);
 
-    logRejectedWord(
-        message,
-        word,
-        reason
-    );
-
-    if (
-        penalty !== 0
-    ) {
-
+    if (penalty !== 0) {
         addScore(
             message.guild.id,
             message.author,
@@ -118,39 +99,35 @@ function rejectWord(
         );
     }
 
-    return react(
-        message,
-        "❌"
-    );
+    return react(message, "❌");
+}
+
+function getActiveHistory(usedWords) {
+    const list = Array.isArray(usedWords) ? usedWords : [];
+    if (REPEAT_WINDOW > 0) {
+        return list.slice(-REPEAT_WINDOW);
+    }
+    return list;
 }
 
 module.exports = {
-
     name: "messageCreate",
 
     async execute(message) {
-
-        /*
-        ========================
-        IGNORE BOT
-        ========================
-        */
-
-        if (message.author.bot)
-            return;
-
-        if (!message.guild)
-            return;
+        if (message.author.bot) return;
+        if (!message.guild) return;
 
         // Đếm tin nhắn nhận được
         increment("messagesReceived");
+
+        const rawContent = message.content.trim();
+        if (!rawContent) return;
 
         /*
         ========================
         VOICE COMMANDS (?join, ?out, etc.)
         ========================
         */
-        const rawContent = message.content.trim();
         if (rawContent.startsWith("?") || rawContent.startsWith("#")) {
             const handled = await handleVoiceMessageCommand(message);
             if (handled) return;
@@ -186,8 +163,8 @@ module.exports = {
                 return message.author.send("Chưa có ván nối từ nào đang chạy trong server.").catch(() => {});
             }
 
-            const recentWords = new Set((game.usedWords || []).slice(-20));
-            const nextWords = getNextWords(game.currentWord).filter(word => !recentWords.has(word));
+            const recentKeys = new Set(getActiveHistory(game.usedWords).map(toMatchKey));
+            const nextWords = getNextWords(game.currentWord).filter(word => !recentKeys.has(toMatchKey(word)));
             const safeWords = nextWords.filter(word => !isDeadWord(word));
             const pool = safeWords.length > 0 ? safeWords : nextWords;
             const hintWord = pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : null;
@@ -215,243 +192,170 @@ module.exports = {
             }
         }
 
+        // Bỏ qua các tin nhắn bắt đầu bằng tiền tố lệnh
+        if (/^[?!#/]/.test(rawContent)) return;
+
         /*
         ========================
-        GET GAME
+        CHECK ACTIVE GAME
         ========================
         */
+        const initialGame = getGame(message.guild.id);
+        if (!initialGame) return;
+        if (initialGame.channelId && message.channel.id !== initialGame.channelId) return;
 
-        const game =
-            getGame(
-                message.guild.id
-            );
-
-        if (!game)
+        // Ở chế độ thường (mặc định), bỏ qua tin nhắn chat không gồm đúng 2 tiếng để tránh spam ❌.
+        // Lưu ý: các lượt 2 token có số/dấu câu (vd: "học1 sinh", "giã t]") VẪN được chuyển vào validator để thả ❌.
+        const rawTokens = rawContent.split(/\s+/).filter(Boolean);
+        if (!STRICT_CHANNEL_MODE && rawTokens.length !== 2) {
             return;
+        }
 
-        if (
-            game.channelId &&
-            message.channel.id !== game.channelId
-        ) return;
-
-        /*
-        ========================
-        INPUT
-        ========================
-        */
-
-        const input =
-            normalizeWord(
-                message.content
-            );
-
-        if (!input)
-            return;
-
-        if (
-            !isTwoWord(input)
-        ) return;
-
-        if (
-            game.lastPlayer ===
-            message.author.id
-        ) {
-
-            addScore(
-                message.guild.id,
-                message.author,
-                -2,
-                "consecutive_turn"
-            );
-
-            return react(
-                message,
-                "⏰"
-            );
+        // Chống spam quá nhanh theo kênh + người chơi
+        const cooldownKey = `${message.channel.id}:${message.author.id}`;
+        const cooldown = cooldownTracker.checkAndMark(cooldownKey);
+        if (!cooldown.allowed) {
+            return react(message, "⏳");
         }
 
         /*
         ========================
-        CHECK RECENT WORDS
+        LOCK THEO KÊNH & KIỂM TRA 3 TẦNG
         ========================
         */
+        return channelLock.run(message.channel.id, async () => {
+            const game = getGame(message.guild.id);
+            if (!game) return;
+            if (game.channelId && message.channel.id !== game.channelId) return;
 
-        if (
-            game.usedWords
-                .slice(-20)
-                .includes(input)
-        ) {
+            const result = await validateWord(rawContent, {
+                currentWord: game.currentWord,
+                usedWords: getActiveHistory(game.usedWords),
+                lastPlayer: game.lastPlayer,
+                authorId: message.author.id,
+                enforceConsecutiveTurn: ENFORCE_CONSECUTIVE_TURN
+            });
 
-            const score =
-                addScore(
-                    message.guild.id,
-                    message.author,
-                    -1,
-                    "repeat_word"
-                );
+            /*
+            ------------------------
+            UNKNOWN: Cả từ điển & AI đều lỗi -> KHÔNG phạt, KHÔNG ghi blacklist, KHÔNG đổi lượt
+            ------------------------
+            */
+            if (result.status === "UNKNOWN") {
+                await react(message, "⚠️");
+                return message.reply({
+                    content: "⚠️ Hệ thống từ điển/AI đang tạm gián đoạn hoặc quá tải. Vui lòng thử lại sau nhé! (Lượt chơi và điểm số được giữ nguyên.)",
+                    allowedMentions: { repliedUser: false }
+                }).catch(console.error);
+            }
 
-            return message.channel.send(
-                `Từ **${input}** đã lặp trong 20 từ gần đây. (-1 điểm, còn ${score.score} điểm)`
-            );
-        }
+            /*
+            ------------------------
+            INVALID: Luật cứng / blacklist / AI từ chối
+            ------------------------
+            */
+            if (result.status === "INVALID") {
+                if (result.reason === "consecutive_turn") {
+                    return rejectWord(message, result.word || rawContent, "consecutive_turn", -2, "consecutive_turn");
+                }
 
-        /*
-        ========================
-        CHECK DICTIONARY
-        ========================
-        */
+                if (result.reason === "repeat_word") {
+                    const score = addScore(
+                        message.guild.id,
+                        message.author,
+                        -1,
+                        "repeat_word"
+                    );
+                    logRejectedWord(message, result.word, "repeat_word");
+                    await react(message, "❌");
+                    return message.channel.send(
+                        `Từ **${result.word}** đã được dùng trong ván này. (-1 điểm, còn ${score.score} điểm)`
+                    ).catch(console.error);
+                }
 
-        if (
-            !isKnownWord(input)
-        ) {
+                if (result.reason === "blacklisted" || result.reason === "ai_invalid") {
+                    return rejectWord(message, result.word, result.reason, -2, "unknown_word");
+                }
 
-            return rejectWord(
-                message,
-                input,
-                "not_in_dictionary",
-                -2,
-                "unknown_word"
-            );
-        }
+                // invalid_format / wrong_connect
+                return rejectWord(message, result.word || rawContent, result.reason, 0);
+            }
 
-        /*
-        ========================
-        CHECK CONNECT
-        ========================
-        */
+            /*
+            ------------------------
+            VALID
+            ------------------------
+            */
+            const acceptedWord = result.word;
+            const nextWordCount = getNextWordCount(acceptedWord);
+            const wordPoints = getWordPoints(nextWordCount);
 
-        if (
-            !checkConnect(
-                game.currentWord,
-                input
-            )
-        ) {
-
-            return rejectWord(
-                message,
-                input,
-                "wrong_connect"
-            );
-        }
-
-        /*
-        ========================
-        VALID
-        ========================
-        */
-
-        const nextWordCount =
-            getNextWordCount(input);
-
-        const wordPoints =
-            getWordPoints(nextWordCount);
-
-        const score =
-            addScore(
+            const score = addScore(
                 message.guild.id,
                 message.author,
                 wordPoints,
                 "correct_word"
             );
 
-        game.turnCount =
-            (
-                Number.isInteger(game.turnCount)
-                    ? game.turnCount
-                    : Math.max(
-                        game.usedWords.length - 1,
-                        0
-                    )
-            ) + 1;
+            game.turnCount =
+                (
+                    Number.isInteger(game.turnCount)
+                        ? game.turnCount
+                        : Math.max((game.usedWords?.length || 1) - 1, 0)
+                ) + 1;
 
-        game.currentWord = input;
+            game.currentWord = acceptedWord;
+            if (!Array.isArray(game.usedWords)) {
+                game.usedWords = [];
+            }
+            game.usedWords.push(acceptedWord);
 
-        game.usedWords.push(input);
+            const maxKeep = REPEAT_WINDOW > 0 ? REPEAT_WINDOW : MAX_HISTORY_SIZE;
+            if (game.usedWords.length > maxKeep) {
+                game.usedWords.splice(0, game.usedWords.length - maxKeep);
+            }
 
-        if (
-            game.usedWords.length > 20
-        ) {
+            game.lastPlayer = message.author.id;
 
-            game.usedWords.shift();
-        }
+            await react(message, "✅");
 
-        game.lastPlayer =
-            message.author.id;
+            if (isDeadWord(acceptedWord)) {
+                let totalScore = score.score;
+                let bonusText = "";
 
-        await react(
-            message,
-            "✅"
-        );
-
-        if (
-            isDeadWord(input)
-        ) {
-
-            let totalScore =
-                score.score;
-
-            let bonusText =
-                "";
-
-            if (
-                game.turnCount >= 3
-            ) {
-
-                const bonus =
-                    addScore(
+                if (game.turnCount >= 3) {
+                    const bonus = addScore(
                         message.guild.id,
                         message.author,
                         20,
                         "dead_win"
                     );
+                    totalScore = bonus.score;
+                    bonusText = " +20 điểm chốt hạ";
+                }
 
-                totalScore =
-                    bonus.score;
+                const nextWord = getRandomWord();
+                if (!nextWord) {
+                    saveGame(message.guild.id);
+                    return message.channel.send(
+                        `🏆 ${message.author} đã thắng với từ **${acceptedWord}**. (+${wordPoints} điểm${bonusText}, tổng ${totalScore} điểm)\nKhông thể bắt đầu vòng mới vì không có từ random.`
+                    );
+                }
 
-                bonusText =
-                    " +20 điểm chốt hạ";
-            }
+                game.currentWord = nextWord;
+                game.usedWords = [nextWord];
+                game.lastPlayer = null;
+                game.turnCount = 0;
 
-            const nextWord =
-                getRandomWord();
-
-            if (!nextWord) {
-
-                saveGame(
-                    message.guild.id
-                );
+                saveGame(message.guild.id);
 
                 return message.channel.send(
-                    `🏆 ${message.author} đã thắng với từ **${input}**. (+${wordPoints} điểm${bonusText}, tổng ${totalScore} điểm)\nKhông thể bắt đầu vòng mới vì không có từ random.`
+                    `🏆 ${message.author} đã thắng với từ **${acceptedWord}**! (+${wordPoints} điểm${bonusText}, tổng ${totalScore} điểm)\nVòng mới bắt đầu với từ: **${nextWord}**`
                 );
             }
 
-            game.currentWord =
-                nextWord;
-
-            game.usedWords = [
-                nextWord
-            ];
-
-            game.lastPlayer =
-                null;
-
-            game.turnCount =
-                0;
-
-            saveGame(
-                message.guild.id
-            );
-
-            return message.channel.send(
-                `🏆 ${message.author} đã thắng với từ **${input}**! (+${wordPoints} điểm${bonusText}, tổng ${totalScore} điểm)\nVòng mới bắt đầu với từ: **${nextWord}**`
-            );
-        }
-
-        saveGame(
-            message.guild.id
-        );
-
-        return null;
+            saveGame(message.guild.id);
+            return null;
+        });
     }
 };

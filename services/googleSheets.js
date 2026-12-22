@@ -3,9 +3,11 @@ const path = require("path");
 const fs = require("fs");
 const { JWT } = require("google-auth-library");
 const { GoogleSpreadsheet } = require("google-spreadsheet");
+const { normalizeVi, toMatchKey } = require("../games/wordconnect/vnNormalize");
 
 let docInstance = null;
 let initPromise = null;
+let wordWriteChain = Promise.resolve();
 
 async function getDoc() {
     if (docInstance) return docInstance;
@@ -64,17 +66,16 @@ async function getSheet(sheetTitle) {
 =====================================================
 */
 
-async function getAllWords() {
+async function getAllWordEntries() {
     try {
         const sheet = await getSheet("Words");
         const rows = await sheet.getRows();
         return rows
-            .filter(row => row.get("status") !== "inactive" && row.get("status") !== "rejected")
             .map(row => ({
                 id: row.get("id"),
-                word: String(row.get("word") || "").trim().toLowerCase(),
-                addedBy: row.get("added_by"),
-                status: row.get("status"),
+                word: normalizeVi(row.get("word") || ""),
+                addedBy: String(row.get("added_by") || "").trim(),
+                status: String(row.get("status") || "active").trim().toLowerCase(),
                 createdAt: row.get("created_at")
             }))
             .filter(item => Boolean(item.word));
@@ -84,41 +85,92 @@ async function getAllWords() {
     }
 }
 
-async function addWordToSheet({ word, addedBy }) {
-    const sheet = await getSheet("Words");
-    const rows = await sheet.getRows();
+async function getAllWords() {
+    const entries = await getAllWordEntries();
+    return entries.filter(item => item.status !== "inactive" && item.status !== "rejected");
+}
 
-    const normalized = String(word || "").trim().toLowerCase();
-    const existed = rows.some(r => String(r.get("word") || "").trim().toLowerCase() === normalized);
-    if (existed) {
-        return { ok: false, existed: true };
-    }
+function enqueueWordSheetWrite(task) {
+    const next = wordWriteChain
+        .catch(() => {})
+        .then(task);
+    wordWriteChain = next;
+    return next;
+}
 
-    // Tính ID lớn nhất hiện tại
-    let maxId = 0;
-    for (const row of rows) {
-        const idVal = Number.parseInt(row.get("id"), 10);
-        if (Number.isFinite(idVal) && idVal > maxId) {
-            maxId = idVal;
+async function upsertWordToSheet({ word, addedBy, status = "active", overwriteExisting = false }) {
+    return enqueueWordSheetWrite(async () => {
+        const sheet = await getSheet("Words");
+        const rows = await sheet.getRows();
+
+        const normalized = normalizeVi(word || "");
+        const targetKey = toMatchKey(normalized);
+        const targetStatus = String(status || "active").trim().toLowerCase();
+
+        const existingRow = rows.find(
+            r => toMatchKey(r.get("word") || "") === targetKey
+        );
+
+        if (existingRow) {
+            const currentStatus = String(existingRow.get("status") || "active").trim().toLowerCase();
+            if (!overwriteExisting || currentStatus === targetStatus) {
+                return { ok: false, existed: true, status: currentStatus, word: normalized };
+            }
+
+            existingRow.set("status", targetStatus);
+            if (addedBy) {
+                existingRow.set("added_by", String(addedBy));
+            }
+            await existingRow.save();
+            return {
+                ok: true,
+                updated: true,
+                id: existingRow.get("id"),
+                word: normalized,
+                addedBy,
+                status: targetStatus,
+                createdAt: existingRow.get("created_at")
+            };
         }
-    }
-    const nextId = maxId + 1;
 
-    const newRow = await sheet.addRow({
-        id: nextId,
-        word: normalized,
-        added_by: String(addedBy || ""),
-        status: "active",
-        created_at: new Date().toISOString()
+        // Tính ID lớn nhất hiện tại
+        let maxId = 0;
+        for (const row of rows) {
+            const idVal = Number.parseInt(row.get("id"), 10);
+            if (Number.isFinite(idVal) && idVal > maxId) {
+                maxId = idVal;
+            }
+        }
+        const nextId = maxId + 1;
+        const createdAt = new Date().toISOString();
+
+        const newRow = await sheet.addRow({
+            id: nextId,
+            word: normalized,
+            added_by: String(addedBy || ""),
+            status: targetStatus,
+            created_at: createdAt
+        });
+
+        return {
+            ok: true,
+            updated: false,
+            id: nextId,
+            word: normalized,
+            addedBy,
+            status: targetStatus,
+            createdAt: newRow.get("created_at") || createdAt
+        };
     });
+}
 
-    return {
-        ok: true,
-        id: nextId,
-        word: normalized,
+async function addWordToSheet({ word, addedBy }) {
+    return upsertWordToSheet({
+        word,
         addedBy,
-        createdAt: newRow.get("created_at")
-    };
+        status: "active",
+        overwriteExisting: false
+    });
 }
 
 /*
@@ -403,8 +455,10 @@ async function updateWordGameStatus({ guildId, channelId, enabled, timeout = 60,
 
 module.exports = {
     getDoc,
+    getAllWordEntries,
     getAllWords,
     addWordToSheet,
+    upsertWordToSheet,
     getQRList,
     addQRToSheet,
     deleteQRFromSheet,
