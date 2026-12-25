@@ -18,8 +18,11 @@ const HINT_COOLDOWN_SECONDS =
         ? configuredHintCooldownSeconds
         : 60;
 
-// Bản sao RAM đồng bộ từ Google Sheet `Users` theo user_id (thành tích dùng chung tất cả các server)
-const usersCache = new Map(); // userId -> UserRecord
+// Nối Từ (noitu_points, noitu_wins): dùng chung TOÀN BỘ server (guild_id = "GLOBAL")
+// Voice (voice_seconds): tách RIÊNG theo từng server (guild_id)
+const GLOBAL_GUILD_ID = googleSheets.GLOBAL_GUILD_ID || "GLOBAL";
+const noituCache = new Map(); // userId -> { userId, displayName, noituPoints, noituWins }
+const voiceCache = new Map(); // guildId -> Map<userId, { guildId, userId, displayName, voiceSeconds }>
 const hintCooldowns = new Map(); // userId -> { hintsUsed, lastHintAt }
 const awardedWinGames = new Set(); // `${guildId}:${gameId}`
 
@@ -38,38 +41,97 @@ function getDisplayName(user) {
 function ensureUserRecord(_guildId, user) {
     const uId = getUserId(user);
 
-    if (!usersCache.has(uId)) {
-        usersCache.set(uId, {
-            guildId: "GLOBAL",
+    if (!noituCache.has(uId)) {
+        noituCache.set(uId, {
+            guildId: GLOBAL_GUILD_ID,
             userId: uId,
             displayName: getDisplayName(user),
             noituPoints: 0,
-            noituWins: 0,
-            voiceSeconds: 0
+            noituWins: 0
         });
     } else {
         const displayName = getDisplayName(user);
         if (displayName) {
-            usersCache.get(uId).displayName = displayName;
+            noituCache.get(uId).displayName = displayName;
         }
     }
 
-    return usersCache.get(uId);
+    return noituCache.get(uId);
 }
 
-function replaceUsersCache(users) {
-    usersCache.clear();
+function ensureVoiceRecord(guildId, userId, displayName = "") {
+    const gId = String(guildId || "").trim();
+    const uId = String(userId || "").trim();
+    if (!voiceCache.has(gId)) {
+        voiceCache.set(gId, new Map());
+    }
+    const guildMap = voiceCache.get(gId);
+    if (!guildMap.has(uId)) {
+        guildMap.set(uId, {
+            guildId: gId,
+            userId: uId,
+            displayName: String(displayName || "").trim(),
+            voiceSeconds: 0
+        });
+    } else if (displayName) {
+        guildMap.get(uId).displayName = String(displayName).trim();
+    }
+    return guildMap.get(uId);
+}
+
+function replaceNoiTuCache(users) {
+    noituCache.clear();
     for (const user of users) {
         const uId = String(user?.userId || "").trim();
         if (!uId) continue;
-        usersCache.set(uId, {
-            guildId: "GLOBAL",
+        noituCache.set(uId, {
+            guildId: GLOBAL_GUILD_ID,
             userId: uId,
             displayName: String(user.displayName || "").trim(),
             noituPoints: Number(user.noituPoints) || 0,
-            noituWins: Number(user.noituWins) || 0,
+            noituWins: Number(user.noituWins) || 0
+        });
+    }
+}
+
+function replaceVoiceGuildCache(guildId, users) {
+    const gId = String(guildId || "").trim();
+    const guildMap = new Map();
+    for (const user of users) {
+        const uId = String(user?.userId || "").trim();
+        if (!uId) continue;
+        guildMap.set(uId, {
+            guildId: gId,
+            userId: uId,
+            displayName: String(user.displayName || "").trim(),
             voiceSeconds: Number(user.voiceSeconds) || 0
         });
+    }
+    voiceCache.set(gId, guildMap);
+}
+
+function replaceAllCaches(users) {
+    noituCache.clear();
+    voiceCache.clear();
+
+    for (const user of users) {
+        const uId = String(user?.userId || "").trim();
+        const gId = String(user?.guildId || GLOBAL_GUILD_ID).trim() || GLOBAL_GUILD_ID;
+        if (!uId) continue;
+
+        // Nối Từ: cộng gộp theo user_id (toàn bộ server)
+        const nRec = ensureUserRecord(GLOBAL_GUILD_ID, {
+            id: uId,
+            displayName: gId === GLOBAL_GUILD_ID || !noituCache.get(uId)?.displayName ? user.displayName : ""
+        });
+        nRec.noituPoints += Number(user.noituPoints) || 0;
+        nRec.noituWins += Number(user.noituWins) || 0;
+
+        // Voice: tách riêng theo từng guild_id (bỏ qua dòng GLOBAL)
+        if (gId !== GLOBAL_GUILD_ID) {
+            const vRec = ensureVoiceRecord(gId, uId, user.displayName);
+            vRec.voiceSeconds += Number(user.voiceSeconds) || 0;
+        }
     }
 }
 
@@ -89,19 +151,29 @@ async function syncUsersFromGoogleSheet({ force = false } = {}) {
         try {
             console.log("⏳ Đang đồng bộ dữ liệu người chơi từ Google Sheet (tab Users)...");
             const users = await googleSheets.getAllUsersFromSheet();
-            replaceUsersCache(users);
+            replaceAllCaches(users);
             // Gộp lại các delta đang chờ flush (nếu có) để không mất điểm/giây voice trong RAM
             const pendingList = typeof googleSheets.getPendingUserDeltas === "function"
                 ? googleSheets.getPendingUserDeltas()
                 : [];
             for (const delta of pendingList) {
-                const entry = ensureUserRecord("GLOBAL", {
-                    id: delta.userId,
-                    displayName: delta.displayName
-                });
-                entry.noituPoints += Number(delta.pointsDelta) || 0;
-                entry.noituWins = Math.max(0, entry.noituWins + (Number(delta.winsDelta) || 0));
-                entry.voiceSeconds = Math.max(0, entry.voiceSeconds + (Number(delta.voiceSecondsDelta) || 0));
+                const pointsDelta = Number(delta.pointsDelta) || 0;
+                const winsDelta = Number(delta.winsDelta) || 0;
+                const voiceDelta = Math.max(0, Number(delta.voiceSecondsDelta) || 0);
+
+                if (pointsDelta !== 0 || winsDelta !== 0) {
+                    const entry = ensureUserRecord(GLOBAL_GUILD_ID, {
+                        id: delta.userId,
+                        displayName: delta.displayName
+                    });
+                    entry.noituPoints += pointsDelta;
+                    entry.noituWins = Math.max(0, entry.noituWins + winsDelta);
+                }
+
+                if (voiceDelta > 0 && delta.guildId && delta.guildId !== GLOBAL_GUILD_ID) {
+                    const vEntry = ensureVoiceRecord(delta.guildId, delta.userId, delta.displayName);
+                    vEntry.voiceSeconds += voiceDelta;
+                }
             }
             hasSynced = true;
             console.log(`✅ Đồng bộ thành công ${users.length} người chơi từ tab Users.`);
@@ -333,9 +405,9 @@ function addVoiceSeconds(guildId, userId, durationSeconds, displayName = "", ses
     const gId = String(guildId || "").trim();
     const uId = String(userId || "").trim();
     const seconds = Math.max(0, Math.floor(Number(durationSeconds) || 0));
-    if (!gId || !uId || seconds <= 0) return false;
+    if (!gId || gId === GLOBAL_GUILD_ID || !uId || seconds <= 0) return false;
 
-    const entry = ensureUserRecord(gId, { id: uId, displayName });
+    const entry = ensureVoiceRecord(gId, uId, displayName);
     entry.voiceSeconds += seconds;
 
     googleSheets.queueUserDelta({
@@ -361,58 +433,79 @@ function addVoiceSeconds(guildId, userId, durationSeconds, displayName = "", ses
     return true;
 }
 
-async function getTopNoiTu(limit = 10) {
+async function getNoiTuLeaderboard(limit = 10, callerUserId = null) {
     const safeLimit = typeof limit === "number" ? limit : 10;
-    const readFn = typeof googleSheets.getAllUsersGlobal === "function"
-        ? () => googleSheets.getAllUsersGlobal({ flushFirst: true })
-        : () => googleSheets.getUsersByGuild("GLOBAL", { flushFirst: true });
+    const readFn = typeof googleSheets.getGlobalNoiTuUsers === "function"
+        ? () => googleSheets.getGlobalNoiTuUsers({ flushFirst: true })
+        : () => googleSheets.getAllUsersGlobal({ flushFirst: true });
 
     const users = await readFn();
-    replaceUsersCache(users);
+    replaceNoiTuCache(users);
 
-    return users
+    const ranked = users
         .filter(u => u.noituPoints > 0)
         .sort((a, b) => {
             if (b.noituPoints !== a.noituPoints) return b.noituPoints - a.noituPoints;
             return b.noituWins - a.noituWins;
         })
-        .slice(0, safeLimit)
         .map((u, index) => ({
             rank: index + 1,
             userId: u.userId,
-            guildId: "GLOBAL",
+            guildId: GLOBAL_GUILD_ID,
             displayName: u.displayName,
             noituPoints: u.noituPoints,
             noituWins: u.noituWins,
             score: u.noituPoints,
             deadWins: u.noituWins
         }));
+
+    const callerId = callerUserId ? String(callerUserId).trim() : null;
+    const callerEntry = callerId ? ranked.find(u => u.userId === callerId) || null : null;
+
+    return {
+        topList: ranked.slice(0, safeLimit),
+        callerEntry
+    };
 }
 
-async function getTopVoice(limit = 10) {
+async function getTopNoiTu(limit = 10) {
+    const { topList } = await getNoiTuLeaderboard(limit);
+    return topList;
+}
+
+async function getVoiceLeaderboard(guildId, limit = 10, callerUserId = null) {
+    const gId = String(guildId || "").trim();
     const safeLimit = typeof limit === "number" ? limit : 10;
-    const readFn = typeof googleSheets.getAllUsersGlobal === "function"
-        ? () => googleSheets.getAllUsersGlobal({ flushFirst: true })
-        : () => googleSheets.getUsersByGuild("GLOBAL", { flushFirst: true });
+    const users = await googleSheets.getUsersByGuild(gId, { flushFirst: true });
+    replaceVoiceGuildCache(gId, users);
 
-    const users = await readFn();
-    replaceUsersCache(users);
-
-    return users
+    const ranked = users
         .filter(u => u.voiceSeconds > 0)
         .sort((a, b) => b.voiceSeconds - a.voiceSeconds)
-        .slice(0, safeLimit)
         .map((u, index) => ({
             rank: index + 1,
             userId: u.userId,
-            guildId: "GLOBAL",
+            guildId: gId,
             displayName: u.displayName,
             voiceSeconds: u.voiceSeconds
         }));
+
+    const callerId = callerUserId ? String(callerUserId).trim() : null;
+    const callerEntry = callerId ? ranked.find(u => u.userId === callerId) || null : null;
+
+    return {
+        topList: ranked.slice(0, safeLimit),
+        callerEntry
+    };
+}
+
+async function getTopVoice(guildId, limit = 10) {
+    const { topList } = await getVoiceLeaderboard(guildId, limit);
+    return topList;
 }
 
 function getCachedLeaderboard(_guildId, limit = HINT_TOP_LIMIT) {
-    return Array.from(usersCache.values())
+    return Array.from(noituCache.values())
         .filter(u => u.noituPoints > 0)
         .sort((a, b) => b.noituPoints - a.noituPoints)
         .slice(0, limit)
@@ -467,6 +560,8 @@ module.exports = {
     migrateLegacyPlayerScores,
     addScore,
     addVoiceSeconds,
+    getNoiTuLeaderboard,
+    getVoiceLeaderboard,
     getTopNoiTu,
     getTopVoice,
     getCachedLeaderboard,

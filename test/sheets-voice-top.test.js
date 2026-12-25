@@ -82,10 +82,18 @@ describe("2. Scoring rules, duplicate win guard & guild isolation", () => {
             assert.equal(rWin2.score, 57);
             assert.equal(rWin2.wins, 2);
 
+            // Kiểm tra Voice được queue RIÊNG theo từng guildId (không dùng GLOBAL)
+            userStatsService.addVoiceSeconds("guild-A", user.id, 120, "Trung");
+            userStatsService.addVoiceSeconds("guild-B", user.id, 300, "Trung");
+
             assert.equal(recordedHistory.length, 2);
             assert.equal(recordedHistory[0].guildId, "guild-A");
             assert.equal(recordedHistory[1].guildId, "guild-B");
-            assert.equal(recordedDeltas.length, 4);
+            assert.equal(recordedDeltas.length, 6);
+            assert.equal(recordedDeltas[4].guildId, "guild-A");
+            assert.equal(recordedDeltas[4].voiceSecondsDelta, 120);
+            assert.equal(recordedDeltas[5].guildId, "guild-B");
+            assert.equal(recordedDeltas[5].voiceSecondsDelta, 300);
         } finally {
             googleSheets.getAllUsersFromSheet = origGetAll;
             googleSheets.queueUserDelta = origQueueDelta;
@@ -283,10 +291,12 @@ describe("3. Voice Tracker (join, move, leave, AFK, bot ignore & restart recover
 });
 
 describe("4. Slash command /top voice & /top noitu", () => {
-    function makeMockInteraction(subcommand, guild) {
+    function makeMockInteraction(subcommand, guild, user = { id: "u1", username: "Trung" }) {
         let replyPayload = null;
         return {
             guild,
+            user,
+            member: { displayName: user.username },
             options: {
                 getSubcommand: () => subcommand
             },
@@ -299,8 +309,9 @@ describe("4. Slash command /top voice & /top noitu", () => {
         };
     }
 
-    it("hiển thị đúng /top voice, /top noitu liên server, fallback tên và dữ liệu rỗng", async () => {
-        const origGetGlobal = googleSheets.getAllUsersGlobal;
+    it("hiển thị /top voice theo từng server, /top noitu liên server, không có text Google Sheets/Tất cả server và hiện hạng người dùng sau ----", async () => {
+        const origGetGlobalNoiTu = googleSheets.getGlobalNoiTuUsers;
+        const origGetByGuild = googleSheets.getUsersByGuild;
 
         const guild = {
             id: "g-1",
@@ -314,45 +325,72 @@ describe("4. Slash command /top voice & /top noitu", () => {
         };
 
         try {
-            // Dữ liệu thực giả lập từ Users sheet (GLOBAL)
-            googleSheets.getAllUsersGlobal = async () => [
-                { guildId: "GLOBAL", userId: "u1", displayName: "Trung cũ", noituPoints: 15000, noituWins: 125, voiceSeconds: 120 * 3600 + 30 * 60 },
-                { guildId: "GLOBAL", userId: "u2", displayName: "Nam", noituPoints: 12500, noituWins: 100, voiceSeconds: 85 * 3600 + 20 * 60 },
-                { guildId: "GLOBAL", userId: "u3", displayName: "An", noituPoints: 0, noituWins: 0, voiceSeconds: 60 * 3600 + 10 * 60 }
-            ];
+            // Voice: chỉ lấy dữ liệu của riêng g-1
+            googleSheets.getUsersByGuild = async guildId => {
+                assert.equal(guildId, "g-1");
+                return [
+                    { guildId: "g-1", userId: "u1", displayName: "Trung cũ", noituPoints: 0, noituWins: 0, voiceSeconds: 120 * 3600 + 30 * 60 },
+                    { guildId: "g-1", userId: "u2", displayName: "Nam", noituPoints: 0, noituWins: 0, voiceSeconds: 85 * 3600 + 20 * 60 },
+                    { guildId: "g-1", userId: "u3", displayName: "An", noituPoints: 0, noituWins: 0, voiceSeconds: 60 * 3600 + 10 * 60 }
+                ];
+            };
 
-            const voiceIx = makeMockInteraction("voice", guild);
+            // Nối Từ: lấy dữ liệu GLOBAL xuyên suốt tất cả server (gồm cả caller ở hạng 12)
+            const manyNoiTu = Array.from({ length: 12 }, (_, i) => ({
+                guildId: "GLOBAL",
+                userId: i === 11 ? "caller-12" : `u${i + 1}`,
+                displayName: i === 0 ? "Trung cũ" : (i === 1 ? "Nam" : `Player${i + 1}`),
+                noituPoints: 15000 - i * 1000,
+                noituWins: 125 - i * 5,
+                voiceSeconds: 0
+            }));
+            googleSheets.getGlobalNoiTuUsers = async () => manyNoiTu;
+
+            // Test /top voice với caller chưa có hạng
+            const voiceIx = makeMockInteraction("voice", guild, { id: "u-none", username: "NewUser" });
             await topCommand.execute(voiceIx);
             const voiceEmbed = voiceIx.getReply().embeds[0].toJSON();
-            assert.equal(voiceEmbed.title, "🏆 TOP VOICE");
+            assert.equal(voiceEmbed.title, "🏆 TOP VOICE SERVER");
             assert.match(voiceEmbed.description, /🥇 \*\*Trung\*\* — 120 giờ 30 phút/);
-            assert.match(voiceEmbed.description, /🥈 \*\*Nam\*\* — 85 giờ 20 phút/);
-            assert.match(voiceEmbed.description, /🥉 \*\*An\*\* — 60 giờ 10 phút/);
+            assert.match(voiceEmbed.description, /🥈 \*\*Nam\*\* \*\(đã rời server\)\* — 85 giờ 20 phút/);
+            assert.match(voiceEmbed.description, /🥉 \*\*An\*\* \*\(đã rời server\)\* — 60 giờ 10 phút/);
+            assert.match(voiceEmbed.description, /\n----\nBạn: \*\*Chưa có hạng\*\*/);
+            assert.equal(voiceEmbed.footer.text, "Server Test");
+            assert.doesNotMatch(JSON.stringify(voiceEmbed), /Google Sheets|Tất cả server/i);
             assert.equal(voiceEmbed.fields[0].value, "266 giờ 0 phút");
 
-            const noituIx = makeMockInteraction("noitu", guild);
+            // Test /top noitu với caller đang ở hạng 12 (ngoài Top 10)
+            const noituIx = makeMockInteraction("noitu", guild, { id: "caller-12", username: "Huy" });
             await topCommand.execute(noituIx);
             const noituEmbed = noituIx.getReply().embeds[0].toJSON();
             assert.equal(noituEmbed.title, "🏆 TOP NỐI TỪ");
             assert.match(noituEmbed.description, /🥇 \*\*Trung\*\* — 15\.000 điểm \| 125 trận thắng/);
-            assert.match(noituEmbed.description, /🥈 \*\*Nam\*\* — 12\.500 điểm \| 100 trận thắng/);
-            assert.doesNotMatch(noituEmbed.description, /An/);
+            assert.match(noituEmbed.description, /🥈 \*\*Nam\*\* — 14\.000 điểm \| 120 trận thắng/);
+            assert.match(noituEmbed.description, /10\. \*\*Player10\*\*/);
+            assert.doesNotMatch(noituEmbed.description, /^11\. /m);
+            assert.match(noituEmbed.description, /\n----\nBạn: \*\*#12\*\* — \*\*Huy\*\* — 4\.000 điểm \| 70 trận thắng/);
+            assert.equal(noituEmbed.footer, undefined);
+            assert.doesNotMatch(JSON.stringify(noituEmbed), /Google Sheets|Tất cả server/i);
+            assert.doesNotMatch(noituEmbed.description, /đã rời server/);
 
             // Dữ liệu rỗng
-            googleSheets.getAllUsersGlobal = async () => [];
+            googleSheets.getGlobalNoiTuUsers = async () => [];
             const emptyIx = makeMockInteraction("noitu", guild);
             await topCommand.execute(emptyIx);
-            assert.match(emptyIx.getReply().embeds[0].toJSON().description, /Chưa có dữ liệu/);
+            const emptyEmbed = emptyIx.getReply().embeds[0].toJSON();
+            assert.match(emptyEmbed.description, /Chưa có dữ liệu/);
+            assert.doesNotMatch(JSON.stringify(emptyEmbed), /Google Sheets|Tất cả server/i);
 
             // Lỗi Google Sheets API -> xử lý an toàn, không crash
-            googleSheets.getAllUsersGlobal = async () => {
+            googleSheets.getUsersByGuild = async () => {
                 throw new Error("HTTP 503 Service Unavailable");
             };
             const errIx = makeMockInteraction("voice", guild);
             await topCommand.execute(errIx);
             assert.match(errIx.getReply().content, /Không thể lấy bảng xếp hạng/);
         } finally {
-            googleSheets.getAllUsersGlobal = origGetGlobal;
+            googleSheets.getGlobalNoiTuUsers = origGetGlobalNoiTu;
+            googleSheets.getUsersByGuild = origGetByGuild;
         }
     });
 });

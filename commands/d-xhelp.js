@@ -43,7 +43,7 @@ function getHelpMessage() {
         "Cho bot rời voice.",
         "",
         "`/top voice`",
-        "Xem bảng xếp hạng Top 10 thời gian tham gia Voice (tính gộp tất cả server).",
+        "Xem bảng xếp hạng Top 10 thời gian tham gia Voice trong server.",
         "",
         "`/top noitu`",
         "Xem bảng xếp hạng Top 10 điểm Nối Từ và số trận thắng (tính gộp tất cả server).",

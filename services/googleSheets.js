@@ -28,8 +28,8 @@ function toSafeInt(value) {
 
 const GLOBAL_GUILD_ID = "GLOBAL";
 
-function makeUserKey(userId) {
-    return String(userId || "").trim();
+function makeUserKey(guildId, userId) {
+    return `${String(guildId || GLOBAL_GUILD_ID).trim()}:${String(userId || "").trim()}`;
 }
 
 function isRetryableSheetError(err) {
@@ -529,12 +529,13 @@ function readUserRow(row, nameHeader = "display_name") {
 }
 
 function mergeDeltaIntoPending(delta) {
+    const guildId = String(delta.guildId || GLOBAL_GUILD_ID).trim() || GLOBAL_GUILD_ID;
     const userId = String(delta.userId || "").trim();
     if (!userId) return null;
 
-    const key = makeUserKey(userId);
+    const key = makeUserKey(guildId, userId);
     const existing = pendingUserDeltas.get(key) || {
-        guildId: GLOBAL_GUILD_ID,
+        guildId,
         userId,
         displayName: "",
         pointsDelta: 0,
@@ -569,17 +570,49 @@ function scheduleBatchFlush(delayMs = DEFAULT_FLUSH_DELAY_MS) {
 }
 
 function queueUserDelta({ guildId, userId, displayName = "", pointsDelta = 0, winsDelta = 0, voiceSecondsDelta = 0 }) {
-    const merged = mergeDeltaIntoPending({
-        guildId,
-        userId,
-        displayName,
-        pointsDelta,
-        winsDelta,
-        voiceSecondsDelta
-    });
-    if (!merged) return false;
-    scheduleBatchFlush();
-    return true;
+    const uId = String(userId || "").trim();
+    if (!uId) return false;
+
+    const safePoints = toSafeInt(pointsDelta);
+    const safeWins = toSafeInt(winsDelta);
+    const safeVoice = Math.max(0, toSafeInt(voiceSecondsDelta));
+    let queued = false;
+
+    // Điểm & số trận thắng Nối Từ luôn lưu chung ở dòng guild_id = "GLOBAL"
+    if (safePoints !== 0 || safeWins !== 0) {
+        if (mergeDeltaIntoPending({
+            guildId: GLOBAL_GUILD_ID,
+            userId: uId,
+            displayName,
+            pointsDelta: safePoints,
+            winsDelta: safeWins,
+            voiceSecondsDelta: 0
+        })) {
+            queued = true;
+        }
+    }
+
+    // Thời gian Voice luôn lưu riêng theo từng guild_id cụ thể
+    if (safeVoice > 0) {
+        const gId = String(guildId || "").trim();
+        if (gId && gId !== GLOBAL_GUILD_ID) {
+            if (mergeDeltaIntoPending({
+                guildId: gId,
+                userId: uId,
+                displayName,
+                pointsDelta: 0,
+                winsDelta: 0,
+                voiceSecondsDelta: safeVoice
+            })) {
+                queued = true;
+            }
+        }
+    }
+
+    if (queued) {
+        scheduleBatchFlush();
+    }
+    return queued;
 }
 
 function queueVoiceSession({ userId, guildId, channelId, joinTime, leaveTime, durationSeconds }) {
@@ -641,19 +674,18 @@ async function flushPendingUsersInternal() {
             const rowMap = new Map();
             for (const row of rows) {
                 const uId = String(row.get("user_id") || "").trim();
+                const gId = String(row.get("guild_id") || GLOBAL_GUILD_ID).trim() || GLOBAL_GUILD_ID;
                 if (!uId) continue;
-                const gId = String(row.get("guild_id") || "").trim();
-                const key = makeUserKey(uId);
-
-                // Ưu tiên dòng đánh dấu GLOBAL nếu một user tình cờ có nhiều dòng cũ
-                if (!rowMap.has(key) || gId === GLOBAL_GUILD_ID) {
+                const key = makeUserKey(gId, uId);
+                if (!rowMap.has(key)) {
                     rowMap.set(key, row);
                 }
             }
 
             const newRows = [];
             for (const delta of batch) {
-                const key = makeUserKey(delta.userId);
+                const targetGuildId = String(delta.guildId || GLOBAL_GUILD_ID).trim() || GLOBAL_GUILD_ID;
+                const key = makeUserKey(targetGuildId, delta.userId);
                 const existingRow = rowMap.get(key);
 
                 if (existingRow) {
@@ -663,9 +695,6 @@ async function flushPendingUsersInternal() {
                     const nextVoice = Math.max(0, current.voiceSeconds + delta.voiceSecondsDelta);
                     const nextName = delta.displayName || current.displayName || delta.userId;
 
-                    if (String(existingRow.get("guild_id") || "").trim() === "") {
-                        existingRow.set("guild_id", GLOBAL_GUILD_ID);
-                    }
                     existingRow.set(nameHeader, nextName);
                     existingRow.set("noitu_points", nextPoints);
                     existingRow.set("noitu_wins", nextWins);
@@ -674,7 +703,7 @@ async function flushPendingUsersInternal() {
                     await existingRow.save();
                 } else {
                     const rowData = {
-                        guild_id: GLOBAL_GUILD_ID,
+                        guild_id: targetGuildId,
                         user_id: delta.userId,
                         [nameHeader]: delta.displayName || delta.userId,
                         voice_seconds: Math.max(0, delta.voiceSecondsDelta),
@@ -827,18 +856,15 @@ async function getAllUsersFromSheet() {
         const nameHeader = getHeaderName(sheet, "display_name", "username");
         const rows = await sheet.getRows();
 
-        // Gộp toàn bộ thành tích theo user_id (xuyên suốt tất cả server)
+        // Giữ nguyên tách biệt theo (guild_id, user_id): GLOBAL cho Nối Từ, guild_id riêng cho Voice
         const merged = new Map();
         for (const row of rows) {
             const user = readUserRow(row, nameHeader);
             if (!user.userId) continue;
 
-            const key = makeUserKey(user.userId);
+            const key = makeUserKey(user.guildId, user.userId);
             if (!merged.has(key)) {
-                merged.set(key, {
-                    ...user,
-                    guildId: GLOBAL_GUILD_ID
-                });
+                merged.set(key, { ...user });
             } else {
                 const prev = merged.get(key);
                 prev.noituPoints += user.noituPoints;
@@ -852,7 +878,10 @@ async function getAllUsersFromSheet() {
     }, "Đọc tab Users");
 }
 
-async function getAllUsersGlobal({ flushFirst = true } = {}) {
+/**
+ * Lấy điểm & số trận thắng Nối Từ gộp chung trên TẤT CẢ server theo user_id.
+ */
+async function getGlobalNoiTuUsers({ flushFirst = true } = {}) {
     if (flushFirst) {
         await flushAllPendingUpdates();
     }
@@ -861,13 +890,67 @@ async function getAllUsersGlobal({ flushFirst = true } = {}) {
     const map = new Map();
 
     for (const user of allUsers) {
-        map.set(user.userId, { ...user, guildId: GLOBAL_GUILD_ID });
+        if (!user.userId) continue;
+        const current = map.get(user.userId) || {
+            guildId: GLOBAL_GUILD_ID,
+            userId: user.userId,
+            displayName: "",
+            noituPoints: 0,
+            noituWins: 0,
+            voiceSeconds: 0
+        };
+        if (user.displayName && (user.guildId === GLOBAL_GUILD_ID || !current.displayName)) {
+            current.displayName = user.displayName;
+        }
+        current.noituPoints += user.noituPoints;
+        current.noituWins += user.noituWins;
+        map.set(user.userId, current);
     }
 
-    // Nếu còn delta chưa flush kịp (vd: lỗi mạng tạm thời), gộp vào bản đọc để không mất hiển thị
+    // Gộp thêm delta Nối Từ chưa flush kịp (nếu có)
     for (const delta of pendingUserDeltas.values()) {
+        if (delta.pointsDelta === 0 && delta.winsDelta === 0) continue;
         const current = map.get(delta.userId) || {
             guildId: GLOBAL_GUILD_ID,
+            userId: delta.userId,
+            displayName: delta.displayName || "",
+            noituPoints: 0,
+            noituWins: 0,
+            voiceSeconds: 0
+        };
+        if (delta.displayName) current.displayName = delta.displayName;
+        current.noituPoints += delta.pointsDelta;
+        current.noituWins = Math.max(0, current.noituWins + delta.winsDelta);
+        map.set(delta.userId, current);
+    }
+
+    return Array.from(map.values());
+}
+
+/**
+ * Lấy dữ liệu người dùng (đặc biệt voice_seconds) RIÊNG theo từng guild_id.
+ */
+async function getUsersByGuild(guildId, { flushFirst = true } = {}) {
+    if (flushFirst) {
+        await flushAllPendingUpdates();
+    }
+
+    const targetGuildId = String(guildId || "").trim();
+    if (!targetGuildId || targetGuildId === GLOBAL_GUILD_ID) return [];
+
+    const allUsers = await getAllUsersFromSheet();
+    const map = new Map();
+
+    for (const user of allUsers) {
+        if (user.guildId !== targetGuildId) continue;
+        map.set(user.userId, { ...user });
+    }
+
+    // Gộp thêm delta Voice của server này chưa flush kịp (nếu có)
+    for (const delta of pendingUserDeltas.values()) {
+        if (delta.guildId !== targetGuildId) continue;
+        const current = map.get(delta.userId) || {
+            guildId: targetGuildId,
             userId: delta.userId,
             displayName: delta.displayName || "",
             noituPoints: 0,
@@ -884,8 +967,8 @@ async function getAllUsersGlobal({ flushFirst = true } = {}) {
     return Array.from(map.values());
 }
 
-async function getUsersByGuild(_guildId, options = {}) {
-    return getAllUsersGlobal(options);
+async function getAllUsersGlobal(options = {}) {
+    return getGlobalNoiTuUsers(options);
 }
 
 async function updateWordGameStatus({ guildId, channelId, enabled, timeout = 60, difficulty = "normal", startedAt = null }) {
@@ -935,7 +1018,9 @@ module.exports = {
     deleteBirthdayFromSheet,
     upsertServer,
     updateWordGameStatus,
+    GLOBAL_GUILD_ID,
     getAllUsersFromSheet,
+    getGlobalNoiTuUsers,
     getAllUsersGlobal,
     getUsersByGuild,
     getPendingUserDeltas,
