@@ -21,6 +21,7 @@ const {
 );
 
 const {
+    generateGameId,
     getHintStatus,
     recordHint,
     HINT_COOLDOWN_SECONDS,
@@ -48,12 +49,14 @@ async function getPlayChannel(interaction) {
 function startGame(guildId, channel, word) {
     stopGame(guildId);
     const game = {
+        gameId: generateGameId(guildId),
         channelId: channel.id,
         initialWord: word,
         currentWord: word,
         usedWords: [word],
         lastPlayer: null,
-        turnCount: 0
+        turnCount: 0,
+        roundWinnerAwarded: false
     };
     createGame(guildId, game);
     return game;

@@ -8,6 +8,81 @@ const { normalizeVi, toMatchKey } = require("../games/wordconnect/vnNormalize");
 let docInstance = null;
 let initPromise = null;
 let wordWriteChain = Promise.resolve();
+let dbWriteChain = Promise.resolve();
+
+const DEFAULT_FLUSH_DELAY_MS = 1500;
+const DEFAULT_MAX_RETRIES = 3;
+const pendingUserDeltas = new Map();
+const pendingVoiceSessions = [];
+const pendingWordGameHistory = [];
+const recordedWinGameIds = new Set();
+const loadedSheetWinKeys = new Set();
+let flushTimer = null;
+let activeFlushPromise = null;
+let winHistoryLoaded = false;
+
+function toSafeInt(value) {
+    const parsed = Number.parseInt(String(value ?? "").trim(), 10);
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+
+const GLOBAL_GUILD_ID = "GLOBAL";
+
+function makeUserKey(userId) {
+    return String(userId || "").trim();
+}
+
+function isRetryableSheetError(err) {
+    const status = err?.response?.status || err?.status || err?.code;
+    if (status === 429 || (typeof status === "number" && status >= 500 && status < 600)) {
+        return true;
+    }
+    const msg = String(err?.message || "").toLowerCase();
+    return (
+        msg.includes("quota") ||
+        msg.includes("rate limit") ||
+        msg.includes("timeout") ||
+        msg.includes("etimedout") ||
+        msg.includes("econnreset") ||
+        msg.includes("socket hang up") ||
+        msg.includes("temporarily unavailable") ||
+        msg.includes("503") ||
+        msg.includes("429")
+    );
+}
+
+async function withRetry(fn, label = "Google Sheets operation", maxRetries = DEFAULT_MAX_RETRIES) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+            return await fn();
+        } catch (err) {
+            lastError = err;
+            if (attempt >= maxRetries || !isRetryableSheetError(err)) {
+                break;
+            }
+            const delayMs = Math.min(1000 * Math.pow(2, attempt - 1), 8000);
+            console.warn(`⚠️ ${label} lỗi (lần ${attempt}/${maxRetries}): ${err.message}. Thử lại sau ${delayMs}ms...`);
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+        }
+    }
+    throw lastError;
+}
+
+function enqueueDbWrite(task) {
+    const next = dbWriteChain
+        .catch(() => {})
+        .then(task);
+    dbWriteChain = next;
+    return next;
+}
+
+function getHeaderName(sheet, preferred, fallback) {
+    const headers = Array.isArray(sheet.headerValues) ? sheet.headerValues : [];
+    if (headers.includes(preferred)) return preferred;
+    if (fallback && headers.includes(fallback)) return fallback;
+    return preferred;
+}
 
 async function getDoc() {
     if (docInstance) return docInstance;
@@ -99,13 +174,25 @@ function enqueueWordSheetWrite(task) {
 }
 
 async function upsertWordToSheet({ word, addedBy, status = "active", overwriteExisting = false }) {
+    const normalized = normalizeVi(word || "");
+    const targetStatus = String(status || "active").trim().toLowerCase();
+
+    // Không bao giờ lưu từ rejected vào Google Sheets (chặn ngay trước khi gọi API)
+    if (targetStatus === "rejected") {
+        return {
+            ok: false,
+            skipped: true,
+            reason: "rejected_not_saved",
+            status: targetStatus,
+            word: normalized
+        };
+    }
+
     return enqueueWordSheetWrite(async () => {
         const sheet = await getSheet("Words");
         const rows = await sheet.getRows();
 
-        const normalized = normalizeVi(word || "");
         const targetKey = toMatchKey(normalized);
-        const targetStatus = String(status || "active").trim().toLowerCase();
 
         const existingRow = rows.find(
             r => toMatchKey(r.get("word") || "") === targetKey
@@ -420,9 +507,386 @@ async function upsertServer({ guildId, guildName, ownerId, joinedAt, enabled = t
 
 /*
 =====================================================
-5. WORDGAME & USERS (Batch update support)
+5. USERS, WORDGAME HISTORY & VOICE SESSIONS (Queue + Batch + Retry)
 =====================================================
 */
+
+function readUserRow(row, nameHeader = "display_name") {
+    const guildId = String(row.get("guild_id") || GLOBAL_GUILD_ID).trim() || GLOBAL_GUILD_ID;
+    const userId = String(row.get("user_id") || "").trim();
+    const displayName = String(
+        row.get(nameHeader) || row.get("display_name") || row.get("username") || ""
+    ).trim();
+
+    return {
+        guildId,
+        userId,
+        displayName,
+        noituPoints: toSafeInt(row.get("noitu_points")),
+        noituWins: toSafeInt(row.get("noitu_wins")),
+        voiceSeconds: toSafeInt(row.get("voice_seconds"))
+    };
+}
+
+function mergeDeltaIntoPending(delta) {
+    const userId = String(delta.userId || "").trim();
+    if (!userId) return null;
+
+    const key = makeUserKey(userId);
+    const existing = pendingUserDeltas.get(key) || {
+        guildId: GLOBAL_GUILD_ID,
+        userId,
+        displayName: "",
+        pointsDelta: 0,
+        winsDelta: 0,
+        voiceSecondsDelta: 0
+    };
+
+    const incomingName = String(delta.displayName || "").trim();
+    if (incomingName) {
+        existing.displayName = incomingName;
+    }
+
+    existing.pointsDelta += toSafeInt(delta.pointsDelta);
+    existing.winsDelta += toSafeInt(delta.winsDelta);
+    existing.voiceSecondsDelta += Math.max(0, toSafeInt(delta.voiceSecondsDelta));
+
+    pendingUserDeltas.set(key, existing);
+    return existing;
+}
+
+function scheduleBatchFlush(delayMs = DEFAULT_FLUSH_DELAY_MS) {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+        flushTimer = null;
+        flushAllPendingUpdates().catch(err => {
+            console.error("⚠️ Lỗi batch flush lên Google Sheet:", err.message || err);
+        });
+    }, delayMs);
+    if (typeof flushTimer.unref === "function") {
+        flushTimer.unref();
+    }
+}
+
+function queueUserDelta({ guildId, userId, displayName = "", pointsDelta = 0, winsDelta = 0, voiceSecondsDelta = 0 }) {
+    const merged = mergeDeltaIntoPending({
+        guildId,
+        userId,
+        displayName,
+        pointsDelta,
+        winsDelta,
+        voiceSecondsDelta
+    });
+    if (!merged) return false;
+    scheduleBatchFlush();
+    return true;
+}
+
+function queueVoiceSession({ userId, guildId, channelId, joinTime, leaveTime, durationSeconds }) {
+    const safeDuration = Math.max(0, toSafeInt(durationSeconds));
+    if (!guildId || !userId || !channelId || safeDuration <= 0) return false;
+
+    pendingVoiceSessions.push({
+        userId: String(userId).trim(),
+        guildId: String(guildId).trim(),
+        channelId: String(channelId).trim(),
+        joinTime: String(joinTime || ""),
+        leaveTime: String(leaveTime || ""),
+        durationSeconds: safeDuration
+    });
+    scheduleBatchFlush();
+    return true;
+}
+
+function queueWordGameHistory({ guildId, userId, gameId, points, result, timestamp }) {
+    const gId = String(guildId || "").trim();
+    const uId = String(userId || "").trim();
+    const matchId = String(gameId || "").trim();
+    const resLabel = String(result || "").trim().toLowerCase();
+    if (!gId || !uId) return false;
+
+    if (resLabel === "win" && matchId) {
+        const winKey = `${gId}:${matchId}`;
+        if (recordedWinGameIds.has(winKey)) {
+            return false;
+        }
+        recordedWinGameIds.add(winKey);
+    }
+
+    pendingWordGameHistory.push({
+        guildId: gId,
+        userId: uId,
+        gameId: matchId,
+        points: toSafeInt(points),
+        result: resLabel || "update",
+        timestamp: String(timestamp || new Date().toISOString())
+    });
+    scheduleBatchFlush();
+    return true;
+}
+
+async function flushPendingUsersInternal() {
+    if (pendingUserDeltas.size === 0) return { flushed: 0 };
+
+    const batch = Array.from(pendingUserDeltas.values());
+    pendingUserDeltas.clear();
+
+    try {
+        await withRetry(async () => {
+            const sheet = await getSheet("Users");
+            await sheet.loadHeaderRow();
+            const nameHeader = getHeaderName(sheet, "display_name", "username");
+            const rows = await sheet.getRows();
+
+            const rowMap = new Map();
+            for (const row of rows) {
+                const uId = String(row.get("user_id") || "").trim();
+                if (!uId) continue;
+                const gId = String(row.get("guild_id") || "").trim();
+                const key = makeUserKey(uId);
+
+                // Ưu tiên dòng đánh dấu GLOBAL nếu một user tình cờ có nhiều dòng cũ
+                if (!rowMap.has(key) || gId === GLOBAL_GUILD_ID) {
+                    rowMap.set(key, row);
+                }
+            }
+
+            const newRows = [];
+            for (const delta of batch) {
+                const key = makeUserKey(delta.userId);
+                const existingRow = rowMap.get(key);
+
+                if (existingRow) {
+                    const current = readUserRow(existingRow, nameHeader);
+                    const nextPoints = current.noituPoints + delta.pointsDelta;
+                    const nextWins = Math.max(0, current.noituWins + delta.winsDelta);
+                    const nextVoice = Math.max(0, current.voiceSeconds + delta.voiceSecondsDelta);
+                    const nextName = delta.displayName || current.displayName || delta.userId;
+
+                    if (String(existingRow.get("guild_id") || "").trim() === "") {
+                        existingRow.set("guild_id", GLOBAL_GUILD_ID);
+                    }
+                    existingRow.set(nameHeader, nextName);
+                    existingRow.set("noitu_points", nextPoints);
+                    existingRow.set("noitu_wins", nextWins);
+                    existingRow.set("voice_seconds", nextVoice);
+
+                    await existingRow.save();
+                } else {
+                    const rowData = {
+                        guild_id: GLOBAL_GUILD_ID,
+                        user_id: delta.userId,
+                        [nameHeader]: delta.displayName || delta.userId,
+                        voice_seconds: Math.max(0, delta.voiceSecondsDelta),
+                        noitu_points: delta.pointsDelta,
+                        noitu_wins: Math.max(0, delta.winsDelta)
+                    };
+                    newRows.push(rowData);
+                }
+            }
+
+            if (newRows.length > 0) {
+                await sheet.addRows(newRows);
+            }
+        }, "Flush tab Users");
+
+        return { flushed: batch.length };
+    } catch (err) {
+        // Giữ lại dữ liệu chưa ghi được để không mất điểm hoặc thời gian voice
+        for (const delta of batch) {
+            mergeDeltaIntoPending(delta);
+        }
+        console.error("⚠️ Lỗi ghi batch vào tab Users (đã giữ lại trong queue):", err.message || err);
+        return { flushed: 0, error: err };
+    }
+}
+
+async function flushPendingVoiceSessionsInternal() {
+    if (pendingVoiceSessions.length === 0) return { flushed: 0 };
+
+    const batch = pendingVoiceSessions.splice(0, pendingVoiceSessions.length);
+
+    try {
+        await withRetry(async () => {
+            const sheet = await getSheet("VoiceTime");
+            const rowsToAdd = batch.map(item => ({
+                user_id: item.userId,
+                guild_id: item.guildId,
+                channel_id: item.channelId,
+                join_time: item.joinTime,
+                leave_time: item.leaveTime,
+                duration: item.durationSeconds
+            }));
+            await sheet.addRows(rowsToAdd);
+        }, "Flush tab VoiceTime");
+
+        return { flushed: batch.length };
+    } catch (err) {
+        pendingVoiceSessions.unshift(...batch);
+        console.error("⚠️ Lỗi ghi batch vào tab VoiceTime (đã giữ lại trong queue):", err.message || err);
+        return { flushed: 0, error: err };
+    }
+}
+
+async function flushPendingWordGameHistoryInternal() {
+    if (pendingWordGameHistory.length === 0) return { flushed: 0 };
+
+    const batch = pendingWordGameHistory.splice(0, pendingWordGameHistory.length);
+
+    try {
+        await withRetry(async () => {
+            const sheet = await getSheet("WordGame");
+
+            if (!winHistoryLoaded) {
+                const existingRows = await sheet.getRows();
+                for (const row of existingRows) {
+                    const gId = String(row.get("guild_id") || "").trim();
+                    const gameId = String(row.get("game_id") || "").trim();
+                    const result = String(row.get("result") || "").trim().toLowerCase();
+                    if (gId && gameId && result === "win") {
+                        const key = `${gId}:${gameId}`;
+                        loadedSheetWinKeys.add(key);
+                        recordedWinGameIds.add(key);
+                    }
+                }
+                winHistoryLoaded = true;
+            }
+
+            const seenInBatch = new Set();
+            const rowsToAdd = [];
+            for (const item of batch) {
+                if (item.result === "win" && item.gameId) {
+                    const winKey = `${item.guildId}:${item.gameId}`;
+                    if (seenInBatch.has(winKey) || loadedSheetWinKeys.has(winKey)) {
+                        continue;
+                    }
+                    seenInBatch.add(winKey);
+                }
+
+                rowsToAdd.push({
+                    guild_id: item.guildId,
+                    user_id: item.userId,
+                    game_id: item.gameId,
+                    points: item.points,
+                    result: item.result,
+                    timestamp: item.timestamp
+                });
+            }
+
+            if (rowsToAdd.length > 0) {
+                await sheet.addRows(rowsToAdd);
+                for (const k of seenInBatch) {
+                    loadedSheetWinKeys.add(k);
+                }
+            }
+        }, "Flush tab WordGame");
+
+        return { flushed: batch.length };
+    } catch (err) {
+        pendingWordGameHistory.unshift(...batch);
+        console.error("⚠️ Lỗi ghi batch vào tab WordGame (đã giữ lại trong queue):", err.message || err);
+        return { flushed: 0, error: err };
+    }
+}
+
+async function flushAllPendingUpdates() {
+    if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+    }
+
+    if (activeFlushPromise) {
+        return activeFlushPromise;
+    }
+
+    activeFlushPromise = enqueueDbWrite(async () => {
+        const users = await flushPendingUsersInternal();
+        const voice = await flushPendingVoiceSessionsInternal();
+        const history = await flushPendingWordGameHistoryInternal();
+        return { users, voice, history };
+    });
+
+    try {
+        return await activeFlushPromise;
+    } finally {
+        activeFlushPromise = null;
+        if (
+            pendingUserDeltas.size > 0 ||
+            pendingVoiceSessions.length > 0 ||
+            pendingWordGameHistory.length > 0
+        ) {
+            scheduleBatchFlush(5000);
+        }
+    }
+}
+
+async function getAllUsersFromSheet() {
+    return withRetry(async () => {
+        const sheet = await getSheet("Users");
+        await sheet.loadHeaderRow();
+        const nameHeader = getHeaderName(sheet, "display_name", "username");
+        const rows = await sheet.getRows();
+
+        // Gộp toàn bộ thành tích theo user_id (xuyên suốt tất cả server)
+        const merged = new Map();
+        for (const row of rows) {
+            const user = readUserRow(row, nameHeader);
+            if (!user.userId) continue;
+
+            const key = makeUserKey(user.userId);
+            if (!merged.has(key)) {
+                merged.set(key, {
+                    ...user,
+                    guildId: GLOBAL_GUILD_ID
+                });
+            } else {
+                const prev = merged.get(key);
+                prev.noituPoints += user.noituPoints;
+                prev.noituWins += user.noituWins;
+                prev.voiceSeconds += user.voiceSeconds;
+                if (user.displayName) prev.displayName = user.displayName;
+            }
+        }
+
+        return Array.from(merged.values());
+    }, "Đọc tab Users");
+}
+
+async function getAllUsersGlobal({ flushFirst = true } = {}) {
+    if (flushFirst) {
+        await flushAllPendingUpdates();
+    }
+
+    const allUsers = await getAllUsersFromSheet();
+    const map = new Map();
+
+    for (const user of allUsers) {
+        map.set(user.userId, { ...user, guildId: GLOBAL_GUILD_ID });
+    }
+
+    // Nếu còn delta chưa flush kịp (vd: lỗi mạng tạm thời), gộp vào bản đọc để không mất hiển thị
+    for (const delta of pendingUserDeltas.values()) {
+        const current = map.get(delta.userId) || {
+            guildId: GLOBAL_GUILD_ID,
+            userId: delta.userId,
+            displayName: delta.displayName || "",
+            noituPoints: 0,
+            noituWins: 0,
+            voiceSeconds: 0
+        };
+        if (delta.displayName) current.displayName = delta.displayName;
+        current.noituPoints += delta.pointsDelta;
+        current.noituWins = Math.max(0, current.noituWins + delta.winsDelta);
+        current.voiceSeconds = Math.max(0, current.voiceSeconds + delta.voiceSecondsDelta);
+        map.set(delta.userId, current);
+    }
+
+    return Array.from(map.values());
+}
+
+async function getUsersByGuild(_guildId, options = {}) {
+    return getAllUsersGlobal(options);
+}
 
 async function updateWordGameStatus({ guildId, channelId, enabled, timeout = 60, difficulty = "normal", startedAt = null }) {
     try {
@@ -453,6 +917,10 @@ async function updateWordGameStatus({ guildId, channelId, enabled, timeout = 60,
     }
 }
 
+function getPendingUserDeltas() {
+    return Array.from(pendingUserDeltas.values()).map(d => ({ ...d }));
+}
+
 module.exports = {
     getDoc,
     getAllWordEntries,
@@ -466,5 +934,13 @@ module.exports = {
     saveBirthdayToSheet,
     deleteBirthdayFromSheet,
     upsertServer,
-    updateWordGameStatus
+    updateWordGameStatus,
+    getAllUsersFromSheet,
+    getAllUsersGlobal,
+    getUsersByGuild,
+    getPendingUserDeltas,
+    queueUserDelta,
+    queueVoiceSession,
+    queueWordGameHistory,
+    flushAllPendingUpdates
 };

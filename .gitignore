@@ -5,6 +5,8 @@ npm-debug.log*
 data/rejected-player-words.txt
 data/wordconnect-games.json
 data/wordconnect-players/*.json
+data/wordconnect-players-migrated.json
+data/voice-sessions.json
 google-credentials.json
 data/.*.tmp
 data/*.tmp

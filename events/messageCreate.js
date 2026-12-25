@@ -26,6 +26,7 @@ const { increment } = require("../services/stats");
 
 const {
     getWordPoints,
+    generateGameId,
     addScore
 } = require("../games/wordconnect/playerStore");
 
@@ -87,15 +88,16 @@ function logRejectedWord(message, word, reason) {
     );
 }
 
-function rejectWord(message, word, reason, penalty = 0, scoreReason = null) {
+async function rejectWord(message, word, reason, penalty = 0, scoreReason = null, gameId = "") {
     logRejectedWord(message, word, reason);
 
     if (penalty !== 0) {
-        addScore(
+        await addScore(
             message.guild.id,
             message.author,
             penalty,
-            scoreReason || reason
+            scoreReason || reason,
+            { gameId }
         );
     }
 
@@ -228,6 +230,11 @@ module.exports = {
             if (!game) return;
             if (game.channelId && message.channel.id !== game.channelId) return;
 
+            if (!game.gameId) {
+                game.gameId = generateGameId(message.guild.id);
+            }
+            const currentGameId = game.gameId;
+
             const result = await validateWord(rawContent, {
                 currentWord: game.currentWord,
                 usedWords: getActiveHistory(game.usedWords),
@@ -256,15 +263,16 @@ module.exports = {
             */
             if (result.status === "INVALID") {
                 if (result.reason === "consecutive_turn") {
-                    return rejectWord(message, result.word || rawContent, "consecutive_turn", -2, "consecutive_turn");
+                    return rejectWord(message, result.word || rawContent, "consecutive_turn", -2, "consecutive_turn", currentGameId);
                 }
 
                 if (result.reason === "repeat_word") {
-                    const score = addScore(
+                    const score = await addScore(
                         message.guild.id,
                         message.author,
                         -1,
-                        "repeat_word"
+                        "repeat_word",
+                        { gameId: currentGameId }
                     );
                     logRejectedWord(message, result.word, "repeat_word");
                     await react(message, "❌");
@@ -274,11 +282,11 @@ module.exports = {
                 }
 
                 if (result.reason === "blacklisted" || result.reason === "ai_invalid") {
-                    return rejectWord(message, result.word, result.reason, -2, "unknown_word");
+                    return rejectWord(message, result.word, result.reason, -2, "unknown_word", currentGameId);
                 }
 
                 // invalid_format / wrong_connect
-                return rejectWord(message, result.word || rawContent, result.reason, 0);
+                return rejectWord(message, result.word || rawContent, result.reason, 0, null, currentGameId);
             }
 
             /*
@@ -290,11 +298,12 @@ module.exports = {
             const nextWordCount = getNextWordCount(acceptedWord);
             const wordPoints = getWordPoints(nextWordCount);
 
-            const score = addScore(
+            const score = await addScore(
                 message.guild.id,
                 message.author,
                 wordPoints,
-                "correct_word"
+                "correct_word",
+                { gameId: currentGameId }
             );
 
             game.turnCount =
@@ -323,15 +332,19 @@ module.exports = {
                 let totalScore = score.score;
                 let bonusText = "";
 
-                if (game.turnCount >= 3) {
-                    const bonus = addScore(
+                if (game.turnCount >= 3 && !game.roundWinnerAwarded) {
+                    game.roundWinnerAwarded = true;
+                    const bonus = await addScore(
                         message.guild.id,
                         message.author,
                         20,
-                        "dead_win"
+                        "dead_win",
+                        { gameId: currentGameId }
                     );
                     totalScore = bonus.score;
-                    bonusText = " +20 điểm chốt hạ";
+                    if (!bonus.duplicateWin) {
+                        bonusText = " +20 điểm chốt hạ";
+                    }
                 }
 
                 const nextWord = getRandomWord();
@@ -346,6 +359,8 @@ module.exports = {
                 game.usedWords = [nextWord];
                 game.lastPlayer = null;
                 game.turnCount = 0;
+                game.gameId = generateGameId(message.guild.id);
+                game.roundWinnerAwarded = false;
 
                 saveGame(message.guild.id);
 

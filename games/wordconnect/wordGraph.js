@@ -18,20 +18,24 @@ const dictionaryStore = new DictionaryStore();
 const dictApiClient = new DictApiClient();
 const aiClient = new AiFallbackClient();
 function handleAiDecisionToSheet({ word, status, provider }) {
-    const sheetStatus = status === "VALID" ? "active" : "rejected";
+    // Tuyệt đối không lưu các từ bị từ chối (rejected / INVALID) lên Google Sheets
+    if (status !== "VALID") {
+        return Promise.resolve({ skipped: true, reason: "rejected_not_saved" });
+    }
+
     const addedBy = `ai:${provider || "unknown"}`;
 
     return googleSheets
         .upsertWordToSheet({
             word,
             addedBy,
-            status: sheetStatus,
+            status: "active",
             overwriteExisting: false
         })
         .then(res => {
             if (res?.ok) {
                 console.log(
-                    `☁️ Đã lưu từ AI lên Google Sheet: "${word}" (${sheetStatus}, ${addedBy})`
+                    `☁️ Đã lưu từ AI lên Google Sheet: "${word}" (active, ${addedBy})`
                 );
             }
         })

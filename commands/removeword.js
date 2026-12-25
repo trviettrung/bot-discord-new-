@@ -2,7 +2,6 @@
 
 const { SlashCommandBuilder, PermissionFlagsBits } = require("discord.js");
 const { dictionaryStore, normalizeVi } = require("../games/wordconnect/wordGraph");
-const googleSheets = require("../services/googleSheets");
 
 const BOT_OWNER_ID = process.env.BOT_OWNER_ID || "772059345990189066";
 
@@ -66,17 +65,8 @@ module.exports = {
         }
 
         if (result.blacklisted) {
-            googleSheets
-                .upsertWordToSheet({
-                    word: result.word,
-                    addedBy: interaction.user.id,
-                    status: "rejected",
-                    overwriteExisting: true
-                })
-                .catch(err => console.error("⚠️ Không thể cập nhật từ rejected lên Google Sheet:", err.message));
-
             return interaction.editReply(
-                `🗑️ Đã xóa **"${result.word}"** khỏi tập hợp lệ và thêm vào \`blacklist.json\` (\`source: admin\`, hot-reload ngay).`
+                `🗑️ Đã xóa **"${result.word}"** khỏi tập hợp lệ và thêm vào \`blacklist.json\` (\`source: admin\`, hot-reload ngay). Từ rejected không được ghi lên Google Sheet.`
             );
         }
 
